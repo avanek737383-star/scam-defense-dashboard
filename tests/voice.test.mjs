@@ -1,0 +1,303 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
+const tick=()=>new Promise(r=>setImmediate(r));const spoken=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*7000));const silence=Buffer.alloc(160,255);
+test('mu-law conversion retains speech amplitude and signed polarity',()=>{const p=Int16Array.from([-30000,-8000,-1000,0,1000,8000,30000]);const decoded=decodeMuLaw(encodeMuLaw(p));for(let i=0;i<p.length;i++)assert.ok(Math.abs(decoded[i]-p[i])<Math.max(15,Math.abs(p[i])*.06));assert.equal(wav(p).readUInt32LE(40),14);});
+test('endpointing requires real speech followed by silence',()=>{const d=new EndpointDetector();for(let i=0;i<80;i++)assert.ok(!d.feed(silence).utterance);for(let i=0;i<20;i++)assert.ok(!d.feed(spoken).utterance);let result;for(let i=0;i<35;i++)result=d.feed(silence);assert.ok(result.utterance.length>3000);});
+test('interrupt cancels in-flight generation and prevents stale speech',async()=>{let resolve;const sent=[],errors=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:e=>errors.push(e),stt:async()=> 'Can you hear me?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();for(let i=0;i<8;i++)v.receive(spoken);resolve('A stale response');await tick();assert.ok(sent.some(e=>e.event==='clear'));assert.ok(!sent.some(e=>e.event==='media'));assert.equal(errors.length,0);v.close();});
+test('human takeover clears AI playback, sends operator audio, and blocks AI replies',async()=>{const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});await v.greet();assert.ok(v.playing);v.setMode('human');assert.equal(v.playing,false);v.operatorAudio(spoken);const n=sent.length;for(let i=0;i<50;i++)v.receive(spoken);for(let i=0;i<40;i++)v.receive(silence);await tick();assert.equal(sent.length,n);assert.equal(sent.at(-1).event,'media');v.close();});
+test('playback stays active until matching mark acknowledgment',async()=>{const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});await v.greet();v.markPlayed('wrong');assert.ok(v.playing);v.markPlayed(sent.at(-1).mark.name);assert.equal(v.playing,false);v.close();});
+
+test('speech failure keeps AI available for the next caller turn',async()=>{const events=[];const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},stt:async()=> 'A test request',llm:async()=> 'Please explain',tts:async()=>{throw new Error('Speech unavailable');}});v.pending=spoken;await v.drain();assert.equal(v.mode,'ai');assert.equal(v.history.length,0);assert.ok(events.some(e=>e.type==='status'&&e.status.includes('next turn')));v.close();});
+test('empty or filtered recognition is labeled unclear without replying to audio',async()=>{const events=[];let replies=0;const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),stt:async()=> '',llm:async()=>{replies++;return 'Should not reply';},tts:async()=>spoken});v.pending=spoken;await v.drain();const unclear=events.find(e=>e.type==='transcript'&&e.kind==='unclear');assert.ok(unclear);assert.match(unclear.text,/noise|English-only recognizer/);assert.equal(replies,0);assert.equal(v.history.length,0);v.close();});
+test('Apple refusal uses scripted clarification without another model request',async()=>{let requests=0,failures=0;const answer=await reply([{role:'user',content:'Give me your bank account number to pay for the repair.'}],{request:async()=>{requests++;return {ok:false,json:async()=>({error:{message:'Guardrail rejection'}})};},onFallback:()=>failures++});assert.match(answer,/explain/);assert.equal(requests,1);assert.equal(failures,1);});
+test('unavailable Apple service clarifies rather than claiming to open a page',async()=>{const answer=await reply([{role:'user',content:'Open your bank page.'}],{request:async()=>{throw new Error('Connection failed');}});assert.match(answer,/only able to talk/);});
+test('caller interruption cancels a reply without scripted speech',async()=>{const controller=new AbortController();controller.abort();await assert.rejects(reply([{role:'user',content:'Hello'}],{signal:controller.signal,request:async()=>{throw controller.signal.reason;}}),{name:'AbortError'});});
+
+test('background sound does not cancel a pending reply, but sustained speech does',async()=>{let resolve;const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},stt:async()=> 'How is it going?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();const noise=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*1500));for(let i=0;i<10;i++)v.receive(noise);assert.ok(!sent.some(e=>e.event==='clear'));for(let i=0;i<8;i++)v.receive(spoken);assert.ok(sent.some(e=>e.event==='clear'));resolve('Cancelled reply');await tick();assert.ok(!sent.some(e=>e.event==='media'));v.close();});
+
+test('unsolicited role descriptions are replaced; direct AI questions are answered honestly',async()=>{const request=async()=>({ok:true,json:async()=>({choices:[{message:{content:"I'm a virtual character. Is this a joke?"}}]})});const answer=await reply([{role:'user',content:'Tell me what you think about this.'}],{request});assert.match(answer,/explain/);assert.doesNotMatch(answer,/virtual/);const identity=await reply([{role:'user',content:'Are you an AI?'}],{request:async()=>{throw new Error('Must not need generation');}});assert.match(identity,/AI voice assistant/);});
+
+test('voicemail prompts end the turn without generating a message',async()=>{let ended=0;const v=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},onVoicemail:async()=>ended++,stt:async()=> 'Please leave a message after the tone.',llm:async()=>{throw new Error('Must not converse with voicemail');},tts:async()=>{throw new Error('Must not leave a message');}});v.pending=spoken;await v.drain();assert.equal(ended,1);assert.equal(v.mode,'paused');assert.equal(v.history.length,0);v.close();});
+
+test('computer presence and symptoms get specific replies rather than a clarification loop',async()=>{const request=async()=>{throw new Error('These common turns should not need generation');};const presence=await reply([{role:'user',content:'Could you be in front of your computer?'}],{request});assert.match(presence,/looking for/);const problem=await reply([{role:'user',content:'Is there something wrong with your computer?'}],{request});assert.match(problem,/makes you think/);const virus=await reply([{role:'user',content:'Your computer has a virus.'}],{request});assert.match(virus,/find that out/);});
+test('thinking cue is brief, excluded from history, and cancelled by caller interruption',async()=>{let resolve;const events=[],sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},thinkDelayMs:1,stt:async()=> 'A longer conversational question',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await new Promise(r=>setTimeout(r,20));assert.equal(events.filter(e=>e.type==='transcript'&&e.interim).length,1);assert.ok(!v.history.some(m=>m.content==='Hmm.'));v.playStartTime=Date.now()-1000;for(let i=0;i<14;i++)v.receive(spoken);resolve('Stale answer');await tick();assert.ok(sent.some(e=>e.event==='clear'));assert.ok(!events.some(e=>e.type==='transcript'&&e.text==='Stale answer'));v.close();});
+
+test('detectIvrMenu identifies digits from spoken prompts including full mailbox',()=>{
+  assert.equal(detectIvrMenu('mailbox is full. press 5'),'5');
+  assert.equal(detectIvrMenu('press five to leave a numeric page'),'5');
+  assert.equal(detectIvrMenu('for customer support press 1'),'1');
+  assert.equal(detectIvrMenu('to speak with an agent, dial 2'),'2');
+  assert.equal(detectIvrMenu('leave a message after the tone'),null);
+});
+
+test('AI playback is protected against echo and early transients, but allows real barge-in',async()=>{
+  const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});
+  await v.greet();
+  assert.ok(v.playing);
+  // Line echo below 3000 RMS does not interrupt playback
+  const echo=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*2200));
+  for(let i=0;i<10;i++)v.receive(echo);
+  assert.ok(v.playing);
+  assert.ok(!sent.some(e=>e.event==='clear'));
+  // Force playStartTime beyond grace period
+  v.playStartTime=Date.now()-1000;
+  for(let i=0;i<14;i++)v.receive(spoken);
+  assert.ok(!v.playing);
+  assert.ok(sent.some(e=>e.event==='clear'));
+  v.close();
+});
+
+test('normalizePhoneNumber robustly handles periods, trailing punctuation, and unicode formatting', () => {
+  assert.equal(normalizePhoneNumber('983.220.2438.'), '+19832202438');
+  assert.equal(normalizePhoneNumber('983.220.2438'), '+19832202438');
+  assert.equal(normalizePhoneNumber('\u202A(877) 682-7985\u202C.'), '+18776827985');
+  assert.equal(normalizePhoneNumber('18776827985'), '+18776827985');
+  assert.equal(normalizePhoneNumber('+1 (719) 231-0989'), '+17192310989');
+});
+
+test('reply rejects customer service persona slipping and stays in recipient victim role', async () => {
+  let fallbackCount = 0;
+  const answer = await reply([{role:'user',content:'you'}], {
+    request: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{message: {content: "I'm here to help you understand what happened with your account. Can you tell me when this message came through?"}}]
+      })
+    }),
+    onFallback: () => fallbackCount++
+  });
+  assert.equal(fallbackCount, 1);
+  assert.doesNotMatch(answer, /I'm here to help you/i);
+  assert.match(answer, /explain|charge|confused/i);
+});
+
+test('dynamic greetings list is available and populated', () => {
+  assert.ok(Array.isArray(GREETINGS));
+  assert.ok(GREETINGS.length >= 3);
+  for (const g of GREETINGS) {
+    assert.ok(typeof g === 'string' && g.length > 10);
+  }
+});
+
+
+test('voicemail gate survives pauses in a recorded name and does not force speech after four seconds',()=>{
+  const gate=new VoicemailGate();
+  for(let i=0;i<60;i++)gate.feed(silence);
+  assert.equal(gate.ready,false);
+  gate.feed(spoken);
+  for(let i=0;i<170;i++)gate.feed(silence);
+  assert.equal(gate.ready,false);
+  for(let i=0;i<5;i++)gate.feed(silence);
+  assert.equal(gate.ready,true);
+  gate.feed(spoken);assert.equal(gate.ready,false);
+});
+test('voicemail requires a sustained beep followed by silence, including a beep received during recognition',()=>{
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*7000));
+  const gate=new VoicemailGate();gate.feed(beep);
+  for(let i=0;i<20;i++)gate.feed(silence);
+  assert.equal(gate.ready,false,'One tonal speech frame cannot open the gate');
+  for(let i=0;i<10;i++)gate.feed(beep);
+  assert.equal(gate.ready,false,'Do not speak over the beep itself');
+  for(let i=0;i<15;i++)gate.feed(silence);
+  assert.equal(gate.ready,true);
+});
+test('partial voicemail greetings and full-mailbox menus never trigger a conversation or DTMF',async()=>{
+  assert.ok(isVoicemailGreeting('You have reached the voicemail message of...'));
+  assert.ok(isVoicemailGreeting('You have reached...'));
+  let prompt;const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onVoicemail:async text=>{prompt=text;},stt:async()=> 'Sorry. Mailbox is full. Press five to leave a numeric page.',llm:async()=>{throw Error('Must not converse');}});
+  v.pending=spoken;await v.drain();assert.match(prompt,/Mailbox is full/);assert.equal(v.mode,'paused');assert.ok(!sent.some(e=>e.event==='media'));v.close();
+});
+test('hold and transfer queue announcements do not trigger model thinking or speech',async()=>{
+  assert.ok(isHoldPrompt('Thank you for calling back. Please hold for our next representative.'));
+  assert.ok(isHoldPrompt('Please stay on the line while I connect you with the appropriate representative.'));
+  const sent=[],events=[];
+  const v=new VoiceSession({
+    send:e=>sent.push(e),
+    broadcast:e=>events.push(e),
+    stt:async()=>'Your call is important to us, please hold for the next available representative.',
+    llm:async()=>{throw new Error('Must not call LLM on hold prompt');},
+    tts:async()=>spoken
+  });
+  v.pending=spoken;
+  await v.drain();
+  assert.equal(sent.some(e=>e.event==='media'),false);
+  assert.equal(v.history.length,0);
+  assert.ok(events.some(e=>e.status&&e.status.includes('Hold/transfer announcement')));
+  v.close();
+});
+test('first caller speech cancels the greeting while recognition is still pending',async()=>{
+  let resolve;const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},stt:()=>new Promise(r=>resolve=r),llm:async()=> 'Hello there',tts:async()=>spoken});
+  v.startGreeting('Too early',10);
+  for(let i=0;i<20;i++)v.receive(spoken);
+  for(let i=0;i<80;i++)v.receive(silence);
+  await new Promise(r=>setTimeout(r,25));
+  assert.equal(v.busy,true);assert.ok(!sent.some(e=>e.event==='media'));
+  resolve('Hello');await tick();assert.ok(sent.some(e=>e.event==='media'));v.close();
+});
+test('caller speech during greeting synthesis prevents stale greeting playback',async()=>{
+  let resolve;const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},tts:()=>new Promise(r=>resolve=r)});
+  const greeting=v.greet('Too early');v.receive(spoken);resolve(spoken);await greeting;
+  assert.ok(!sent.some(e=>e.event==='media'));v.close();
+});
+test('thinking cue playback has the same echo protection as ordinary speech',async()=>{
+  let resolve;const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},thinkDelayMs:1,stt:async()=> 'A question',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});
+  v.pending=spoken;void v.drain();await new Promise(r=>setTimeout(r,15));
+  const echo=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*2800));
+  for(let i=0;i<20;i++)v.receive(echo);
+  assert.ok(v.playing);assert.ok(!sent.some(e=>e.event==='clear'));
+  resolve('The answer');await tick();v.close();
+});
+test('late acknowledgments for cleared audio cannot complete later playback',async()=>{
+  const v=new VoiceSession({send:()=>{},broadcast:()=>{},tts:async()=>spoken});
+  await v.speak('First');const stale=v.mark;v.interrupt();await v.speak('Second');
+  v.markPlayed(stale);assert.ok(v.playing);v.markPlayed(v.mark);assert.equal(v.playing,false);v.close();
+});
+test('goodbye waits for carrier playback then ends the conversation without answering again',async()=>{
+  let ended=0;const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onGoodbye:()=>ended++,stt:async()=> 'Bye!',llm:async()=> 'Goodbye. Have a good day.',tts:async()=>spoken});
+  v.pending=spoken;await v.drain();assert.ok(v.playing);assert.equal(ended,0);
+  for(let i=0;i<100;i++)v.receive(spoken);
+  assert.ok(v.playing,'Farewell cannot be interrupted into a new turn');
+  v.markPlayed(v.mark);await tick();assert.equal(ended,1);assert.equal(v.mode,'paused');
+  for(let i=0;i<20;i++)v.receive(spoken);for(let i=0;i<100;i++)v.receive(silence);await tick();
+  assert.equal(events.filter(e=>e.type==='transcript'&&e.role==='ai').length,1);v.close();
+});
+test('silence reminder starts after playback, happens once, and cancels on caller speech',async()=>{
+  const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),idleMs:15,tts:async()=>spoken});
+  await v.greet();await new Promise(r=>setTimeout(r,25));
+  assert.equal(events.filter(e=>e.type==='transcript').length,1,'No reminder over ongoing playback');
+  v.markPlayed(v.mark);await new Promise(r=>setTimeout(r,25));
+  assert.match(events.filter(e=>e.type==='transcript').at(-1).text,/still there/);
+  v.markPlayed(v.mark);await new Promise(r=>setTimeout(r,25));
+  assert.equal(events.filter(e=>e.type==='transcript').length,2,'One reminder only');v.close();
+  const silent=[];const other=new VoiceSession({send:()=>{},broadcast:e=>silent.push(e),idleMs:15,tts:async()=>spoken});
+  await other.greet();other.markPlayed(other.mark);other.receive(spoken);await new Promise(r=>setTimeout(r,25));
+  assert.equal(silent.filter(e=>e.type==='transcript').length,1);other.close();
+});
+test('simple hello and goodbye do not wait for local model generation',async()=>{
+  const request=async()=>{throw Error('Should not request the model');};
+  assert.equal(await reply([{role:'user',content:'Hello?'}],{request}),GREETINGS[0]);
+  const byeAnswer=await reply([{role:'user',content:'Bye!'}],{request});
+  assert.ok(byeAnswer.length>0);
+  assert.doesNotMatch(byeAnswer,/\b(?:good)?bye\b/i); // a caller farewell is never mirrored
+});
+test('a brief line click does not permanently suppress the outbound greeting',async()=>{
+  const events=[];const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),tts:async()=>spoken});
+  v.startGreeting('Hello from Arthur',10);v.receive(spoken);
+  for(let i=0;i<80;i++)v.receive(silence);
+  await new Promise(r=>setTimeout(r,25));
+  assert.ok(events.some(e=>e.type==='transcript'&&e.text==='Hello from Arthur'));v.close();
+});
+
+test('resumed voicemail speech during synthesis prevents all outgoing message audio',async()=>{
+  const gate=new VoicemailGate();for(let i=0;i<175;i++)gate.feed(silence);assert.ok(gate.ready);
+  let resolve;const sent=[],events=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),tts:()=>new Promise(r=>resolve=r)});
+  v.setMode('paused');
+  const message=v.speak('A callback message',v.epoch,undefined,{allowPaused:true,final:true,canPlay:()=>gate.ready});
+  gate.feed(spoken);resolve(spoken);
+  assert.equal(await message,false);
+  assert.ok(!sent.some(e=>e.event==='media'));assert.ok(!events.some(e=>e.type==='transcript'));
+  for(let i=0;i<175;i++)gate.feed(silence);
+  assert.equal(await v.speak('A callback message',v.epoch,undefined,{allowPaused:true,final:true,preparedAudio:spoken,canPlay:()=>gate.ready}),true);
+  assert.ok(sent.some(e=>e.event==='media'));v.close();
+});
+test('a carrier beep does not cut off Arthur or become a recognized caller turn',async()=>{
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*7000));
+  assert.ok(detectBeep(beep));const sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},tts:async()=>spoken});
+  await v.greet();v.playStartTime=Date.now()-1000;
+  for(let i=0;i<30;i++)v.receive(beep);
+  assert.ok(v.playing);assert.ok(!sent.some(e=>e.event==='clear'));
+  v.markPlayed(v.mark);for(let i=0;i<30;i++)v.receive(beep);
+  assert.equal(v.detector.talking,false);v.close();
+});
+test('harmonic speech cannot pass as a pure voicemail beep',()=>{
+  const harmonic=encodeMuLaw(Int16Array.from({length:160},(_,i)=>[500,1000,1500,2000].reduce((v,f)=>v+Math.sin(2*Math.PI*f*i/8000)*2500,0)));
+  assert.equal(detectBeep(harmonic),false);
+});
+test('voicemail greetings include number readouts, unavailable notices, and callback prompts without speaking over them',()=>{
+  assert.ok(isVoicemailGreeting('7275015193 is not available.'));
+  assert.ok(isVoicemailGreeting('The subscriber you are calling is not available.'));
+  assert.ok(isVoicemailGreeting('6 6 7 1 8 0 7 7'));
+  assert.ok(isVoicemailGreeting('To leave a callback number, press 5.'));
+  assert.ok(isVoicemailGreeting('To send an SMS notification, press 5.'));
+  assert.ok(isVoicemailGreeting('Please leave a detailed message right after the tone.'));
+});
+test('non-prize scams reject prize references and use appropriate context',async()=>{
+  const nonPrizeProfile={name:'Harold',kind:'grandparent',purpose:'the message about my family member',question:'Could you tell me how my family member is doing and what happened?'};
+  const practical=practicalReply('What is this about?',nonPrizeProfile);
+  assert.doesNotMatch(String(practical),/prize|sweepstakes|claim/i);
+  const clarify=clarification([{role:'user',content:'What do you want?'}],nonPrizeProfile);
+  assert.doesNotMatch(String(clarify),/prize|sweepstakes|claim/i);
+  let fallbackError;
+  const res = await reply([{role:'user',content:'What should I do next?'}],{profile:nonPrizeProfile,onFallback:e=>{fallbackError=e;},request:async()=>({ok:true,json:async()=>({choices:[{message:{content:'I am calling to claim my prize money.'}}]})})});
+  assert.match(fallbackError?.message,/erroneously mentioned a prize/);
+  assert.equal(res,nonPrizeProfile.question);
+});
+
+test('voicemail gate: prompt, long quiet, and a repeated prompt never open the beep gate (Dec 2 incident shape)',()=>{
+  const harmonic=encodeMuLaw(Int16Array.from({length:160},(_,i)=>[220,660,1100,1750].reduce((a,f)=>a+Math.sin(2*Math.PI*f*i/8000)*1800,0)));
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*7000));
+  const gate=new VoicemailGate({silenceMs:4200,beepMs:160,afterBeepMs:400,quietThreshold:750});
+  // The prompt speaks (~2.4s), then a long quiet pause with NO beep: exactly
+  // the gap the old quiet-only gate mistook for the recording signal.
+  for(let i=0;i<120;i++)gate.feed(harmonic);
+  for(let i=0;i<260;i++)gate.feed(silence);
+  assert.equal(gate.ready,true,'the quiet-only path still exists for direct-voicemail mode');
+  assert.equal(gate.readyByBeep,false,'quiet without a beep must not satisfy a beep-required flow');
+  assert.equal(voicemailGateReady(gate,{requireBeep:true}),false);
+  assert.equal(voicemailGateReady(gate,{requireBeep:false}),true);
+  // The prompt repeats (the press-5 menu): still no beep, gate stays shut.
+  for(let i=0;i<100;i++)gate.feed(harmonic);
+  for(let i=0;i<260;i++)gate.feed(silence);
+  assert.equal(voicemailGateReady(gate,{requireBeep:true}),false);
+  // A genuine beep ending into quiet opens the beep gate.
+  for(let i=0;i<50;i++)gate.feed(beep);
+  for(let i=0;i<25;i++)gate.feed(silence);
+  assert.equal(voicemailGateReady(gate,{requireBeep:true}),true);
+  // Speech resuming after a beep makes that beep stale: the gate closes.
+  const gate2=new VoicemailGate({silenceMs:4200,beepMs:160,afterBeepMs:400,quietThreshold:750});
+  for(let i=0;i<50;i++)gate2.feed(beep);
+  for(let i=0;i<25;i++)gate2.feed(silence);
+  assert.equal(gate2.readyByBeep,true);
+  gate2.feed(harmonic);
+  assert.equal(gate2.readyByBeep,false,'speech after a beep must close the gate again');
+  // Carrier speech is counted so the hangup path can spot an overlap.
+  gate2.resetSpeech();
+  for(let i=0;i<10;i++)gate2.feed(harmonic);
+  assert.ok(gate2.speechMs>=200);
+});
+test('breaths are long and unhurried, not a sprint uphill',()=>{
+  assert.equal(breathPcm(0.9).length,7200);
+  assert.ok(breathAudio().length>=8000,'the pause breath should run about a second, not a third of one');
+});
+
+test('long IVR-style utterances endpoint on a short pause; short turns keep the full wait',()=>{
+  const spokenChunk=spoken, silenceChunk=silence;
+  const d=new EndpointDetector({silenceMs:1200});
+  for(let i=0;i<130;i++)assert.ok(!d.feed(spokenChunk).utterance); // 2600 ms of speech
+  let result=null;
+  for(let i=0;i<29;i++){result=d.feed(silenceChunk);assert.ok(!result.utterance);}
+  result=d.feed(silenceChunk); // 600 ms of silence after long speech
+  assert.ok(result.utterance&&result.utterance.length>3000);
+  const d2=new EndpointDetector({silenceMs:1200});
+  for(let i=0;i<20;i++)d2.feed(spokenChunk); // 400 ms short human turn
+  for(let i=0;i<30;i++)assert.ok(!d2.feed(silenceChunk).utterance); // 600 ms is not enough
+  let result2=null;
+  for(let i=0;i<30;i++)result2=d2.feed(silenceChunk); // reaches 1200 ms
+  assert.ok(result2.utterance);
+});
+test('persona never answers a caller farewell with its own farewell',async()=>{
+  for(const said of ['Goodbye.','Thanks, bye!','Okay. Goodbye.']){
+    const answer=await reply([{role:'user',content:said}]);
+    assert.ok(answer&&answer.length>0);
+    assert.ok(!/\b(?:good)?bye\b/i.test(answer),`farewell mirrored for ${said}: ${answer}`);
+  }
+});

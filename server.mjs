@@ -1,0 +1,449 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import {readFile,writeFile,mkdir,rename,access,readdir,mkdtemp,rm} from 'node:fs/promises';
+import {join,extname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process';
+import {WebSocketServer,WebSocket} from 'ws';
+import {VoiceSession} from './voice-session.mjs';
+import {applyCarrierStatus} from './call-state.mjs';
+import {appendPostCallNote,updateCaseMemory,purgeCaseRecord,detectObservedPitch} from './case-notes.mjs';
+import {availableVoiceProfiles,createCallProfile,contextError,getCallbackMessage} from './call-profile.mjs';
+import {PacedMonitorAudio} from './monitor-audio.mjs';
+import {transcribe,reply,summarizePostCall,mergeCaseMemory,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber} from './audio.mjs';
+import {runImageOcr,extractCaseFromOcr} from './case-ocr.mjs';
+export {normalizePhoneNumber};
+const root=fileURLToPath(new URL('.',import.meta.url)),dataDir=process.env.DATA_DIR||join(root,'data');
+await mkdir(dataDir,{recursive:true,mode:0o700});
+const store={cases:[],trash:[],events:[],stats:{totalCalls:0,totalDurationSeconds:0,totalVoicemails:0},stopped:false};try{Object.assign(store,JSON.parse(await readFile(join(dataDir,'state.json'),'utf8')));}catch(e){if(e.code!=='ENOENT')throw new Error('Stored dashboard data is invalid; restore it before starting.');}if(!store.trash)store.trash=[];
+let lastCall=null;
+try{
+  const callsDir=join(dataDir,'calls'),files=await readdir(callsDir);
+  let count=0,dur=0,vms=0;
+  for(const f of files){
+    if(!f.endsWith('.json'))continue;
+    try{
+      const d=JSON.parse(await readFile(join(callsDir,f),'utf8'));
+      count++;
+      if(d.startedAt&&Number.isFinite(Date.parse(d.startedAt))&&(!lastCall||Date.parse(d.startedAt)>Date.parse(lastCall.startedAt)))lastCall=d;
+      if(d.startedAt&&d.endedAt)dur+=Math.max(0,(new Date(d.endedAt)-new Date(d.startedAt))/1000);
+      if(d.transcript?.some(t=>t.role==='ai'&&t.text&&(/calling back|call me back|[REDACTED-PHONE]/i.test(t.text)))||(d.reason&&/voicemail/i.test(d.reason)))vms++;
+    }catch{}
+  }
+  store.stats={totalCalls:count,totalDurationSeconds:Math.round(dur),totalVoicemails:vms};
+}catch{}
+let persistQueue=Promise.resolve();function persist(){const snapshot=JSON.stringify(store,null,2);persistQueue=persistQueue.catch(()=>{}).then(async()=>{const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,join(dataDir,'state.json'));});return persistQueue;}
+// Migrate the former latched stop into the new hangup-only control.
+if(store.stopped){store.stopped=false;await persist();}
+function audit(action,detail=''){store.events.unshift({id:crypto.randomUUID(),at:new Date().toISOString(),action,detail});store.events=store.events.slice(0,150);void persist().catch(()=>console.error('Could not save dashboard state'));}
+const sessions=new Map(),calls=new Map(),monitors=new Set();let modelLoaded=false,caffeinate=null,trialBusy=false,hangupInProgress=false;
+const publicBase=()=>String(process.env.WEBHOOK_PUBLIC_BASE_URL||'').replace(/\/$/,'');
+const json=(res,status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(data));};
+const xml=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
+function twiml(res,body){res.writeHead(200,{'content-type':'text/xml'});res.end('<?xml version="1.0" encoding="UTF-8"?><Response>'+body+'</Response>');}
+async function body(req,max=2*1024*1024){let n=0,chunks=[];for await(const c of req){n+=c.length;if(n>max)throw Object.assign(new Error('Request too large'),{status:413});chunks.push(c);}return Buffer.concat(chunks);}
+async function parse(req){const b=await body(req);return b.length?JSON.parse(b.toString()):{};}
+function sid(req){return (req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('sid='))?.slice(4);}
+function auth(req){const key=sid(req),s=sessions.get(key);if(!s)return false;s.last=Date.now();return true;}
+function validOrigin(req){if(!req.headers.origin)return true;try{return new URL(req.headers.origin).host===req.headers.host;}catch{return false;}}
+export function signature(req,params={},trailingSlash=false,websocket=false){const token=process.env.TWILIO_AUTH_TOKEN;if(!token||!publicBase())return false;const data=Object.keys(params).sort().reduce((s,k)=>s+k+params[k],(websocket?publicBase().replace(/^https:/,'wss:'):publicBase())+req.url+(trailingSlash&&!req.url.endsWith('/')?'/':''));const expected=crypto.createHmac('sha1',token).update(data).digest('base64'),got=req.headers['x-twilio-signature']||'';return Buffer.byteLength(got)===Buffer.byteLength(expected)&&crypto.timingSafeEqual(Buffer.from(got),Buffer.from(expected));}
+function callSnapshot(c){return {id:c.id,caseId:c.caseId,phone:c.phone,label:c.label,status:c.status,mode:c.voice?.mode||(c.status==='in-progress'?'audio-connecting':'dialing'),activity:c.activity||'',revision:c.revision||0,ended:c.ended,reason:c.reason||'',duo:Boolean(c.isDuo||c.duoPartnerId),duoPartnerId:c.duoPartnerId||null,directVoicemail:Boolean(c.directVoicemail),profile:c.profile?{name:c.profile.name,voice:c.profile.voice,kind:c.profile.kind,greeting:c.profile.greeting}:null};}
+function sendMonitors(callId,event){for(const m of monitors)if((!m.callId||m.callId===callId)&&sessions.has(m.sid)&&m.ws.readyState===WebSocket.OPEN)m.ws.send(JSON.stringify(event));}
+function broadcastAll(event){for(const m of monitors)if(sessions.has(m.sid)&&m.ws.readyState===WebSocket.OPEN)m.ws.send(JSON.stringify(event));}
+const serverQueue={active:false,caseId:null,total:1,remaining:0,directVoicemail:false,duo:false,timer:null};
+function getQueueSnapshot(){return {active:serverQueue.active,caseId:serverQueue.caseId,total:serverQueue.total,remaining:serverQueue.remaining,directVoicemail:serverQueue.directVoicemail,duo:serverQueue.duo};}
+function cancelServerQueue(reason='Queue cancelled'){if(serverQueue.timer){clearTimeout(serverQueue.timer);serverQueue.timer=null;}const had=serverQueue.remaining;serverQueue.active=false;serverQueue.remaining=0;serverQueue.caseId=null;broadcastAll({type:'queue',queue:getQueueSnapshot(),reason});if(had>0)audit('QUEUE_CANCELLED',`${had} remaining calls aborted: ${reason}`);}
+function broadcast(callId,event){
+ const c=calls.get(callId);
+ if(c&&event.type==='audio'&&event.track==='ai'){
+   c.monitorAudio??=new PacedMonitorAudio(e=>sendMonitors(callId,e));
+   c.monitorAudio.push(event.payload);
+   return;
+ }
+ if(c&&event.type==='clear'){
+   c.monitorAudio?.clear();
+ }
+ if(c&&event.type!=='audio'){
+   if(event.type==='transcript'){c.transcript??=[];c.transcript.push({at:new Date().toISOString(),role:event.role,text:event.text,...(event.kind?{kind:event.kind}:{})});}
+   if(event.type==='status')c.activity=['queued','initiated','ringing','in-progress','completed','failed','busy','no-answer','canceled'].includes(event.status)?'':event.status;
+   c.revision=(c.revision||0)+1;event={...callSnapshot(c),...event,callStatus:c.status,revision:c.revision};
+ }
+ sendMonitors(callId,event);
+}
+async function logCallSummary(c){if(c.logged)return;c.logged=true;if(c.caseId&&![...store.cases,...store.trash].some(item=>item.id===c.caseId))return;try{const callsDir=join(dataDir,'calls');await mkdir(callsDir,{recursive:true,mode:0o700});const ts=new Date().toISOString().replace(/[:.]/g,'-');const safeNum=(c.phone||'unknown').replace(/[^0-9]/g,'');const logPath=join(callsDir,`call_${ts}_${safeNum}.json`);const summary={id:c.id,caseId:c.caseId,sid:c.sid,phone:c.phone,label:c.label,startedAt:c.startedAt,endedAt:new Date().toISOString(),status:c.status,reason:c.reason||'',profile:c.profile,transcript:c.transcript||[]};await writeFile(logPath,JSON.stringify(summary,null,2),{mode:0o600});if(c.caseId&&![...store.cases,...store.trash].some(item=>item.id===c.caseId)){await rm(logPath,{force:true});return;}lastCall=summary;audit('CALL_TRANSCRIPT_SAVED',`${c.phone}: ${summary.transcript.length} turns`);if(!store.stats)store.stats={totalCalls:0,totalDurationSeconds:0,totalVoicemails:0};store.stats.totalCalls=(store.stats.totalCalls||0)+1;const dur=c.startedAt&&c.endedAt?Math.max(0,Math.round((new Date(c.endedAt)-new Date(c.startedAt))/1000)):0;store.stats.totalDurationSeconds=(store.stats.totalDurationSeconds||0)+dur;if(summary.transcript.some(t=>t.role==='ai'&&t.text&&t.text.includes('calling back about'))||(c.reason&&c.reason.toLowerCase().includes('voicemail'))){store.stats.totalVoicemails=(store.stats.totalVoicemails||0)+1;}void persist().catch(()=>console.error('Could not save dashboard state'));postCallChain=postCallChain.then(()=>createPostCallNote(summary)).then(()=>flagPitchIfObserved(summary)).catch(err=>{console.error('Failed to create post-call note:',err);audit('POST_CALL_NOTE_FAILED','Local summary was not saved');});}catch(err){console.error('Failed to log call summary:',err);}}
+async function deleteCaseRecords(caseIds){
+ const deleted=new Set(caseIds);
+ if(lastCall&&deleted.has(lastCall.caseId))lastCall=null;
+ const dir=join(dataDir,'calls');
+ let files;try{files=await readdir(dir);}catch(err){if(err.code==='ENOENT')return;throw err;}
+ for(const file of files){
+   if(!file.endsWith('.json'))continue;
+   const path=join(dir,file);
+   let record;try{record=JSON.parse(await readFile(path,'utf8'));}catch(err){if(err.code==='ENOENT'||err instanceof SyntaxError)continue;throw err;}
+   if(deleted.has(record.caseId))await rm(path,{force:true});
+ }
+}
+async function createPostCallNote(callSummary){
+ const item=await appendPostCallNote({callSummary,cases:store.cases||[],trash:store.trash||[],summarize:summarizePostCall,persist,findCaseById:id=>[...store.cases,...store.trash].find(item=>item.id===id)});
+ if(item){
+   audit('POST_CALL_NOTE_SAVED',item.label);
+   await refreshCaseMemory(item);
+ }
+}
+async function flagPitchIfObserved(callSummary){
+  if(!callSummary?.caseId)return;
+  const item=[...store.cases,...store.trash].find(x=>x.id===callSummary.caseId);
+  if(!item||item.pitchObserved)return;
+  const result=detectObservedPitch(callSummary.transcript||[]);
+  if(!result.pitched)return;
+  item.pitchObserved=true;
+  item.pitchObservedAt=callSummary.endedAt||new Date().toISOString();
+  item.pitchCallId=callSummary.id;
+  await persist();
+  audit('PITCH_OBSERVED',item.label+' ('+result.markers.join(', ')+')');
+  broadcastAll({type:'state_updated',message:'Pitch observed on '+item.label+' — flagged on the case.'});
+}
+let postCallChain=Promise.resolve();
+async function refreshCaseMemory(item){
+ try{
+   await updateCaseMemory({item,isPresent:()=>[...store.cases,...store.trash].includes(item),merge:mergeCaseMemory,persist});
+ }catch(err){console.error('Case memory update failed:',err);audit('CASE_MEMORY_FAILED','Saved call notes retained; memory update will retry on the next call');}
+}
+async function loadModel(){if(modelLoaded)return;const healthUrl=(process.env.APPLE_FM_BASE_URL||'http://127.0.0.1:1976/v1').replace(/\/v1\/?$/,'')+'/health';let r;try{r=await fetch(healthUrl,{signal:AbortSignal.timeout(5000)});}catch(e){throw new Error('Local Apple Foundation Model service is not running on port 1976. Check "sudo fm license" or start the fm service.');}if(!r.ok)throw new Error('Apple model service is not responding.');modelLoaded=true;}
+async function release(){if(sessions.size||[...calls.values()].some(c=>!c.ended)||trialBusy)return;if(caffeinate){caffeinate.kill();caffeinate=null;}modelLoaded=false;}
+function awake(){if(!caffeinate){caffeinate=spawn('/usr/bin/caffeinate',['-dimsu'],{stdio:'ignore'});caffeinate.on('error',()=>{caffeinate=null;});}}
+async function twilio(path,params){let r;try{r=await fetch(`https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/${path}.json`,{method:'POST',headers:{authorization:'Basic '+Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64'),'content-type':'application/x-www-form-urlencoded'},body:params,signal:AbortSignal.timeout(15000)});}catch(e){throw new Error(`Failed to connect to Twilio: ${e.message}`);}const d=await r.json();if(!r.ok)throw new Error(d.message||'Twilio request failed');return d;}
+function getOutboundNumbers(){const raw=process.env.TWILIO_PHONE_NUMBERS||process.env.TWILIO_PHONE_NUMBER||'';return raw.split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);}
+let lastOutboundNumber=null;
+export function normalizeCaseSettings({repeatCount,directVoicemail},fallback={}){
+ const vm=directVoicemail!==undefined?Boolean(directVoicemail):Boolean(fallback.directVoicemail);
+ const min=vm?2:1;
+ const raw=repeatCount!==undefined?Number(repeatCount):Number(fallback.repeatCount);
+ let val=Number.isFinite(raw)?Math.round(raw):min;
+ val=Math.min(40,Math.max(min,val));
+ if(vm&&val%2!==0)val=val<40?val+1:40;
+ return {repeatCount:val,directVoicemail:vm};
+}
+export function pickOutboundNumber(){const list=getOutboundNumbers();if(!list.length)return process.env.TWILIO_PHONE_NUMBER;if(list.length===1)return list[0];const candidates=list.filter(n=>n!==lastOutboundNumber),pool=candidates.length?candidates:list;const chosen=pool[Math.floor(Math.random()*pool.length)];lastOutboundNumber=chosen;return chosen;}
+function configured(){return !!(process.env.TWILIO_ACCOUNT_SID&&process.env.TWILIO_AUTH_TOKEN&&getOutboundNumbers().length&&publicBase());}
+async function readiness(){const files=[process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin',process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg'];const a=await Promise.all(files.map(p=>access(p).then(()=>true,()=>false)));return a.every(Boolean);}
+async function startCallFlow(item,{directVoicemail=false,fromNumber=null}={}){
+  const profile=createCallProfile(item,{voices:await availableVoiceProfiles(),previous:lastProfiles.get(item.phone)});
+  const speechOptions={voice:profile.voice,rate:profile.rate};
+  await Promise.all([
+    synthesize(profile.greeting,speechOptions),
+    ...THINKING_CUES.map(cue=>synthesize(cue.speech,{voice:profile.voice,rate:Math.round((profile.rate||148)*(cue.rateScale||0.84))})),
+    synthesize(profile.voicemailMessage,speechOptions),
+    synthesize(getCallbackMessage(profile),speechOptions)
+  ]);
+  const c={id:crypto.randomUUID(),caseId:item.id,phone:item.phone,label:item.label,profile,revision:0,startedAt:new Date().toISOString(),nonce:crypto.randomBytes(32).toString('hex'),status:'requesting',ended:false,transcript:[],directVoicemail:Boolean(directVoicemail)};
+  calls.set(c.id,c);
+  const callerId=fromNumber||pickOutboundNumber();
+  const params=new URLSearchParams({To:item.phone,From:callerId,Url:publicBase()+'/twilio/voice/outbound?id='+c.id,StatusCallback:publicBase()+'/twilio/voice/status?id='+c.id});
+  if(['true','1'].includes(process.env.ENABLE_RECORDING)){params.append('Record','true');params.append('RecordingChannels','dual');}
+  for(const event of ['initiated','ringing','answered','completed'])params.append('StatusCallbackEvent',event);
+  c.requestPromise=twilio('Calls',params);
+  const result=await c.requestPromise;
+  c.sid=result.sid;
+  c.callerId=callerId;
+  applyCarrierStatus(c,result.status||'queued');
+  lastProfiles.set(item.phone,profile);
+  audit('OUTBOUND_CALL_APPROVED',`${item.label} (via ${callerId})`);
+  return c;
+}
+
+function purgeFullMailboxCase(caseId, reason='Remote mailbox is full') {
+  if(!caseId) return;
+  const removed = purgeCaseRecord(store, caseId);
+  if(removed){
+    void persist();
+    void deleteCaseRecords([caseId]).catch(err=>console.error('Could not delete case records:',err));
+    audit('CASE_AUTO_PURGED', `${removed.label} (${reason} — permanently deleted)`);
+    broadcastAll({type:'state_updated', message:`${removed.label} mailbox is full — case permanently deleted.`});
+  }
+}
+
+function checkQueueAdvance(endedCall){
+  const hasFullMailbox=/\bmailbox\s+is\s+full\b/i.test(endedCall?.reason||'')||endedCall?.transcript?.some(t=>/\bmailbox\s+is\s+full\b/i.test(t.text));
+  if(hasFullMailbox){
+    cancelServerQueue('Remote mailbox is full');
+    purgeFullMailboxCase(endedCall?.caseId, 'Remote mailbox full');
+    return;
+  }
+  if(!serverQueue.active||serverQueue.remaining<=0)return;
+  const activeCalls=[...calls.values()].filter(c=>!c.ended);
+  if(activeCalls.length>0)return;
+  if(serverQueue.timer)return;
+  const nextBatch=(serverQueue.duo&&getOutboundNumbers().length>=2)?2:1;
+  broadcastAll({type:'queue',queue:getQueueSnapshot(),message:`Call batch ended. Queuing next ${nextBatch} call(s) in 2.5s (${serverQueue.remaining} remaining)…`});
+  serverQueue.timer=setTimeout(async()=>{
+    serverQueue.timer=null;
+    if(!serverQueue.active||serverQueue.remaining<=0)return;
+    const targetCase=store.cases.find(x=>x.id===serverQueue.caseId);
+    if(!targetCase){cancelServerQueue('Target case not found');return;}
+    try{
+      if(serverQueue.duo&&getOutboundNumbers().length>=2){
+        serverQueue.remaining=Math.max(0,serverQueue.remaining-2);
+        if(serverQueue.remaining<=0)serverQueue.active=false;
+        const [next1,next2]=await Promise.all([
+          startCallFlow(targetCase,{directVoicemail:serverQueue.directVoicemail,fromNumber:getOutboundNumbers()[0]}),
+          startCallFlow(targetCase,{directVoicemail:serverQueue.directVoicemail,fromNumber:getOutboundNumbers()[1]})
+        ]);
+        next1.duoPartnerId=next2.id;
+        next2.duoPartnerId=next1.id;
+        next1.isDuo=true;
+        next2.isDuo=true;
+      }else{
+        serverQueue.remaining=Math.max(0,serverQueue.remaining-1);
+        if(serverQueue.remaining<=0)serverQueue.active=false;
+        await startCallFlow(targetCase,{directVoicemail:serverQueue.directVoicemail});
+      }
+      broadcastAll({type:'queue',queue:getQueueSnapshot()});
+    }catch(err){
+      console.error('Failed to launch queued call:',err);
+      cancelServerQueue('Queue error: '+err.message);
+    }
+  },2500);
+}
+
+async function endCall(c,reason='Call ended by operator') {
+ if(c.ended)return;
+ if(c.ending)return c.ending;
+ c.ending=(async()=>{
+   clearTimeout(c.greetingTimer);c.cancelVoicemail?.();
+   if(!c.sid&&c.requestPromise){try{const created=await c.requestPromise;c.sid=created?.sid;}catch{}}
+   if(c.sid){
+     try{
+       const result=await twilio('Calls/'+c.sid,new URLSearchParams({Status:'completed'}));
+       c.status=result.status||'completed';
+     }catch(e){
+       if(/not in-progress|already completed|not found/i.test(e.message)){
+         c.status='completed';
+       }else{
+         throw e;
+       }
+     }
+   }
+   c.ended=true;if(!c.status||c.status==='requesting')c.status='completed';c.reason=reason;
+   c.voice?.close();c.ws?.close();
+   broadcast(c.id,{type:'ended',status:c.status,reason});
+   await logCallSummary(c);audit('CALL_ENDED',reason);await release();
+   checkQueueAdvance(c);
+ })();
+ try{return await c.ending;}finally{c.ending=null;}
+}
+async function handleVoicemail(c,ws,text,{requireBeep=false}={}) {
+ const finish=reason=>endCall(c,reason);
+ if(/\bmailbox\s+is\s+full\b/i.test(text)){
+   audit('VOICEMAIL_FULL','No message attempted');
+   purgeFullMailboxCase(c.caseId, 'Remote mailbox full');
+   await finish('Remote mailbox is full; no message left');
+   return;
+ }
+ if(c.voicemailActive||c.voicemailCompleted)return;
+ c.voicemailActive=true;
+ audit('VOICEMAIL_DETECTED','Waiting for a sustained beep or prompt silence');
+ broadcast(c.id,{type:'status',status:'Voicemail detected; waiting for prompt to finish…'});
+ c.voicemailGate.resetQuiet();
+ const message=c.profile?.voicemailMessage||VOICEMAIL_MESSAGE;
+ const promptReady=()=>voicemailGateReady(c.voicemailGate,{requireBeep});
+ // Prepare the whole message first. The prompt may resume during slow synthesis.
+ let audio;
+ try{audio=await synthesize(message,{voice:c.profile?.voice,rate:c.profile?.rate});}catch{c.voicemailActive=false;await finish('Could not prepare voicemail message');return;}
+ const deadline=Date.now()+35000;
+ while(!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN&&c.voice&&!c.voice.closed&&c.voicemailActive){
+   const ready=await new Promise(resolve=>{
+     let done=false;
+     const cleanup=result=>{if(done)return;done=true;clearTimeout(timer);c.voicemailListener=null;c.cancelVoicemail=null;resolve(result);};
+     const timer=setTimeout(()=>cleanup(false),Math.max(0,deadline-Date.now()));
+     c.cancelVoicemail=()=>cleanup(false);
+     c.voicemailListener=()=>{if(promptReady())cleanup(true);};
+     c.voicemailListener();
+   });
+   if(c.ended||c.ending||ws.readyState!==WebSocket.OPEN||!c.voice||c.voice.closed||!c.voicemailActive)return;
+   if(!ready){
+     c.voicemailActive=false;
+     if(c.operatorTakeover){c.operatorTakeover=false;broadcast(c.id,{type:'status',status:'Operator took control during voicemail'});return;}
+     // No genuine beep was confirmed before the deadline. Never speak on a
+     // latched or partial tone (that is how a message gets talked over a
+     // repeating prompt with no recording running): hand the line back to
+     // listening so the prompt can be classified again, or the carrier can
+     // end the call.
+     if(requireBeep){c.voice.setMode('ai');broadcast(c.id,{type:'status',status:'No voicemail beep confirmed; listening again'});}
+     else await finish('Voicemail greeting did not finish; no message left');
+     return;
+   }
+   try{
+     c.voicemailCompleted=true;
+     c.voicemailActive=false;
+     c.voicemailGate.resetSpeech();
+     const sent=await c.voice.speak(message,c.voice.epoch,undefined,{allowPaused:true,final:true,preparedAudio:audio});
+     if(sent){audit('VOICEMAIL_LEAVING_MESSAGE','Voicemail message sent');return;}
+   }catch{await finish('Could not play voicemail message');return;}
+ }
+}
+
+const attempts=new Map(),lastProfiles=new Map();let pendingDial=null,dialEpoch=0;
+// Bulk-imported (Reddit) case text must not carry quote marks: quotes are the
+// dashboard's exact-error-relay syntax, and imported quotes are not errors.
+const stripImportQuotes=s=>String(s??'').replace(/[\u201c\u201d"]/g,'').replace(/\s+/g,' ');
+const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'http://localhost');if(!validOrigin(req))return json(res,403,{error:'Cross-origin request rejected'});
+ if(req.method==='POST'&&url.pathname==='/api/login'){const now=Date.now(),key=req.socket.remoteAddress||'local';const attempt=attempts.get(key);if(attempt&&now-attempt.at<60000&&attempt.count>=10)return json(res,429,{error:'Try again in one minute'});const b=await parse(req);if(b.username!==(process.env.DASHBOARD_USER||'operator')||b.password!==process.env.DASHBOARD_PASSWORD){attempts.set(key,{at:attempt?.at&&now-attempt.at<60000?attempt.at:now,count:attempt&&now-attempt.at<60000?attempt.count+1:1});return json(res,401,{error:'Invalid credentials'});}attempts.delete(key);const key2=crypto.randomBytes(24).toString('hex');sessions.set(key2,{last:now});awake();void loadModel().catch(()=>audit('APPLE_MODEL_UNAVAILABLE','Check the local Apple model service'));res.setHeader('set-cookie',`sid=${key2}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`);return json(res,200,{ok:true});}
+ if(url.pathname.startsWith('/api/')&&!auth(req))return json(res,401,{error:'Unauthorized'});
+ if(req.method==='POST'&&url.pathname==='/api/logout'){const key=sid(req);sessions.delete(key);for(const m of monitors)if(m.sid===key)m.ws.close();await release();return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/heartbeat')return json(res,200,{ok:true});
+ if(req.method==='GET'&&url.pathname==='/api/state')return json(res,200,{...store,cases:store.cases||[],trash:store.trash||[],stats:store.stats||{totalCalls:0,totalDurationSeconds:0,totalVoicemails:0},calls:[...calls.values()].map(callSnapshot),lastCall,queue:getQueueSnapshot(),ai:{provider:'apple',model:'Apple on-device system model',loaded:modelLoaded,loading:false},twilioConfigured:configured(),speechReady:await readiness(),webhook:publicBase()+'/twilio/voice/incoming'});
+ if(req.method==='POST'&&url.pathname==='/api/queue/cancel'){cancelServerQueue('Operator canceled queue');return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/ai/load'){await loadModel();return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/setup'){const b=await parse(req),phone=normalizePhoneNumber(b.phone);if(!/^AC[a-f\d]{32}$/i.test(b.accountSid||'')||!/^[a-f\d]{32}$/i.test(b.authToken||'')||!phone)return json(res,400,{error:'Check the Account SID, auth token, and valid Twilio number.'});const values={TWILIO_ACCOUNT_SID:b.accountSid,TWILIO_AUTH_TOKEN:b.authToken,TWILIO_PHONE_NUMBER:phone};let env=await readFile(join(root,'.env'),'utf8');for(const[k,v]of Object.entries(values)){const line=k+'='+v;env=env.match(new RegExp('^'+k+'=.*$','m'))?env.replace(new RegExp('^'+k+'=.*$','m'),line):env+'\n'+line;process.env[k]=v;}await writeFile(join(root,'.env'),env,{mode:0o600});audit('TWILIO_CONFIGURED','Credentials saved locally');return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/cases/ocr'){
+   const raw=await body(req,20*1024*1024);
+   const ct=String(req.headers['content-type']||'').toLowerCase();
+   let imgBuf=null,ext='.png';
+   if(ct.includes('application/json')){
+     const b=raw.length?JSON.parse(raw.toString('utf8')):{};
+     const src=String(b.image||'');
+     const m=src.match(/^data:image\/([a-z0-9+.-]+);base64,(.+)$/i);
+     if(m){
+       const sub=m[1].toLowerCase();
+       ext=sub==='jpeg'?'.jpg':sub==='heic'||sub==='heif'?'.heic':'.'+sub.replace(/[^a-z0-9]/g,'');
+       imgBuf=Buffer.from(m[2],'base64');
+     }else if(src){
+       imgBuf=Buffer.from(src,'base64');
+       if(b.ext)ext=String(b.ext).startsWith('.')?String(b.ext):'.'+String(b.ext);
+     }
+     if(b.filename&&extname(String(b.filename)))ext=extname(String(b.filename)).toLowerCase();
+   }else if(ct.startsWith('image/')){
+     imgBuf=raw;
+     const sub=ct.split('/')[1]?.split(';')[0]?.trim();
+     if(sub)ext=sub==='jpeg'?'.jpg':'.'+sub.replace(/[^a-z0-9]/g,'');
+   }
+   if(!imgBuf||!imgBuf.length)return json(res,400,{error:'Please select a valid image file.'});
+   const dir=await mkdtemp(join(tmpdir(),'scam-ocr-'));
+   try{
+     const imgPath=join(dir,'upload'+ext.replace(/[^a-z0-9.]/gi,''));
+     await writeFile(imgPath,imgBuf,{mode:0o600});
+     const ocrResult=await runImageOcr(imgPath);
+     const extracted=await extractCaseFromOcr(ocrResult);
+     return json(res,200,extracted);
+   }finally{await rm(dir,{recursive:true,force:true});}
+ }
+ if(req.method==='POST'&&url.pathname==='/api/cases'){const b=await parse(req);const phone=normalizePhoneNumber(b.phone),label=String(b.label??'').trim();if(!phone)return json(res,400,{error:'Please enter a valid phone number (e.g. (555) 123-4567 or +15551234567).'});if(!label)return json(res,400,{error:'Please enter a case label.'});if(b.confirmed!==true)return json(res,400,{error:'Please confirm that this is a verified case or permitted test.'});const error=contextError(b.reason);if(error)return json(res,422,{error});const isReddit=Boolean(b.fromReddit||b.source==='reddit');const settings=normalizeCaseSettings(b);const c={id:crypto.randomUUID(),phone,label:(isReddit?stripImportQuotes(label):label).slice(0,100),reason:(isReddit?stripImportQuotes(b.reason):String(b.reason||'')).slice(0,500),notes:String(b.notes||'').trim().slice(0,2000),confirmedAt:new Date().toISOString(),...settings,...(isReddit?{source:'reddit',fromReddit:true}:{})};store.cases.unshift(c);audit('CASE_CONFIRMED',c.label);return json(res,201,c);}
+ if(req.method==='PATCH'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/settings')){
+   const caseId=url.pathname.slice('/api/cases/'.length,-'/settings'.length);
+   const c=store.cases.find(x=>x.id===caseId);if(!c)return json(res,404,{error:'Case not found'});
+   const b=await parse(req);
+   Object.assign(c,normalizeCaseSettings(b,c));
+   await persist();
+   broadcastAll({type:'state_updated'});
+   return json(res,200,c);
+ }
+ if(req.method==='PATCH'&&url.pathname.startsWith('/api/cases/')){
+   const c=store.cases.find(c=>c.id===url.pathname.slice('/api/cases/'.length));if(!c)return json(res,404,{error:'Case not found'});
+   const b=await parse(req),error=contextError(b.reason);if(error)return json(res,422,{error});
+   const phone=normalizePhoneNumber(b.phone||c.phone);if(!phone)return json(res,400,{error:'Enter a valid phone number.'});
+   const label=b.label===undefined?c.label:String(b.label).trim();if(!label)return json(res,400,{error:'Please enter a case label.'});
+   const patchReddit=b.fromReddit!==undefined||b.source!==undefined?Boolean(b.fromReddit||b.source==='reddit'):Boolean(c.fromReddit||c.source==='reddit');
+   Object.assign(c,{phone,label:(patchReddit?stripImportQuotes(label):label).slice(0,100),reason:(patchReddit?stripImportQuotes(String(b.reason).trim()):String(b.reason).trim()).slice(0,500)});
+   if(b.notes!==undefined)c.notes=String(b.notes).trim().slice(0,2000);
+   if(b.fromReddit!==undefined||b.source!==undefined){
+     if(patchReddit){c.source='reddit';c.fromReddit=true;}
+     else{delete c.source;delete c.fromReddit;}
+   }
+   await persist();audit('CASE_UPDATED',c.label);return json(res,200,c);
+ }
+ if(req.method==='DELETE'&&url.pathname.startsWith('/api/cases/')){const caseId=url.pathname.slice('/api/cases/'.length);const item=store.cases.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found'});store.cases=store.cases.filter(c=>c.id!==caseId);item.archivedAt=new Date().toISOString();if(!store.trash)store.trash=[];store.trash.unshift(item);await persist();audit('CASE_ARCHIVED',item.label);return json(res,200,{ok:true,archived:true});}
+ if(req.method==='POST'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/restore')){const caseId=url.pathname.slice('/api/cases/'.length, -'/restore'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found in recycle bin'});store.trash=store.trash.filter(c=>c.id!==caseId);delete item.archivedAt;store.cases.unshift(item);await persist();audit('CASE_RESTORED',item.label);return json(res,200,{ok:true,restored:true});}
+ if(req.method==='DELETE'&&url.pathname.startsWith('/api/trash/')){const caseId=url.pathname.slice('/api/trash/'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Item not found'});store.trash=store.trash.filter(c=>c.id!==caseId);await persist();await deleteCaseRecords([caseId]);audit('CASE_PURGED',item.label);return json(res,200,{ok:true});}
+ if(req.method==='DELETE'&&url.pathname==='/api/trash'){const deleted=store.trash.map(item=>item.id);store.trash=[];await persist();await deleteCaseRecords(deleted);audit('TRASH_EMPTIED');return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/calls'){
+   const b=await parse(req),item=store.cases.find(c=>c.id===b.caseId);
+   if(store.stopped||hangupInProgress)return json(res,409,{error:'Please wait for the current call to finish hanging up.'});
+   if(!item||b.approved!==true||b.processingConsent!==true)return json(res,400,{error:'Confirm the case, call approval, and permission for live audio processing.'});
+   const error=contextError(item.reason);if(error)return json(res,422,{error});
+   const outboundNums=getOutboundNumbers();
+   const isDuo=Boolean(b.duo||(b.directVoicemail&&outboundNums.length>=2));
+   const maxActive=isDuo?2:1;
+   if(pendingDial||[...calls.values()].filter(c=>!c.ended).length>=maxActive)return json(res,409,{error:'Finish the active call first.'});
+   if(!configured())return json(res,503,{error:'Reconnect Twilio locally before calling.'});
+   const epoch=dialEpoch,requestId=crypto.randomUUID();pendingDial=requestId;
+   try{
+     await loadModel();if(!await readiness())return json(res,503,{error:'Local speech dependencies are missing.'});
+     const count=Math.max(1,Number(b.count||1));
+     if(serverQueue.timer){clearTimeout(serverQueue.timer);serverQueue.timer=null;}
+     serverQueue.caseId=item.id;
+     serverQueue.total=count;
+     serverQueue.directVoicemail=Boolean(b.directVoicemail);
+     serverQueue.duo=isDuo;
+     serverQueue.active=count>(isDuo?2:1);
+     serverQueue.remaining=Math.max(0,count-(isDuo?2:1));
+     if(isDuo&&outboundNums.length>=2){
+       const [c1,c2]=await Promise.all([
+         startCallFlow(item,{directVoicemail:b.directVoicemail,fromNumber:outboundNums[0]}),
+         startCallFlow(item,{directVoicemail:b.directVoicemail,fromNumber:outboundNums[1]})
+       ]);
+       c1.duoPartnerId=c2.id;
+       c2.duoPartnerId=c1.id;
+       c1.isDuo=true;
+       c2.isDuo=true;
+       if(epoch!==dialEpoch){await Promise.all([endCall(c1,'Call canceled during dialing'),endCall(c2,'Call canceled during dialing')]);return json(res,409,{error:'Call was canceled.'});}
+       broadcastAll({type:'queue',queue:getQueueSnapshot()});
+       return json(res,201,{...callSnapshot(c1),duoCallId:c2.id,queue:getQueueSnapshot()});
+     }else{
+       const c=await startCallFlow(item,{directVoicemail:b.directVoicemail});
+       if(epoch!==dialEpoch){await endCall(c,'Call canceled during dialing');return json(res,409,{error:'Call was canceled.'});}
+       broadcastAll({type:'queue',queue:getQueueSnapshot()});
+       return json(res,201,{...callSnapshot(c),queue:getQueueSnapshot()});
+     }
+   }finally{if(pendingDial===requestId)pendingDial=null;}
+ }
+ if(req.method==='POST'&&url.pathname==='/api/call/control'){const b=await parse(req),c=calls.get(b.id);if(!c||c.ended)return json(res,404,{error:'No active call'});if(b.action==='end'){if(c.duoPartnerId){const partner=calls.get(c.duoPartnerId);if(partner&&!partner.ended)void endCall(partner,'Call ended by operator');}await endCall(c);}else if(c.voice){if(b.action==='dtmf'&&(b.digit||b.digits)){
+    // An operator sending tones or a PIN is taking the wheel: pause the AI so
+    // it cannot talk over the menu, leave a voicemail, or hang up mid-navigation.
+    c.operatorControl=true;if(c.voicemailActive)c.operatorTakeover=true;c.voicemailActive=false;c.cancelVoicemail?.();
+    if(c.voice.mode==='ai')c.voice.setMode('paused');
+    broadcast(c.id,{type:'status',status:'Operator control: AI paused — your tones are in charge (Resume AI hands it back)'});
+    audit('OPERATOR_DTMF_CONTROL','Operator sent tones; AI paused');
+    const digits=String(b.digits||b.digit);for(const d of digits){if(/^[0-9*#]$/.test(d))await c.voice.sendDtmf(d);}
+   }else if(b.action==='speak'||b.action==='default-voice'){c.voicemailActive=false;c.cancelVoicemail?.();const msg=getCallbackMessage(c.profile);broadcast(c.id,{type:'status',status:'Speaking callback message…'});audit('OPERATOR_SPEAK_CALLBACK',msg);await c.voice.speakDirect(msg);}else if(b.action==='cancel-voicemail'){c.directVoicemail=false;c.voicemailActive=false;c.cancelVoicemail?.();c.voice.setMode('ai');broadcast(c.id,{type:'status',status:'Voicemail mode canceled — switched to live AI conversation'});audit('OPERATOR_CANCEL_VOICEMAIL');c.voice.startGreeting(c.profile?.greeting||getRandomGreeting(),400);}else{if(b.action==='resume')c.operatorControl=false;if(b.action==='takeover')c.operatorControl=true;c.voice.setMode(b.action==='takeover'?'human':b.action==='resume'?'ai':'paused');}}else return json(res,409,{error:'Audio stream is not connected yet'});return json(res,200,{ok:true});}
+ if(req.method==='POST'&&['/api/hangup','/api/emergency-stop'].includes(url.pathname)){
+   if(hangupInProgress)return json(res,409,{error:'Call hangup is already in progress.'});
+   cancelServerQueue('Hang up initiated by operator');
+   hangupInProgress=true;dialEpoch++;
+   try{
+     const results=await Promise.allSettled([...calls.values()].filter(c=>!c.ended).map(c=>{c.voice?.setMode('paused');return endCall(c,'Call ended by operator');}));
+     audit('OPERATOR_HANGUP');
+     return json(res,200,{ok:results.every(r=>r.status==='fulfilled'),error:results.some(r=>r.status==='rejected')?'A call could not be ended. Tap Hang up call again.':null});
+   }finally{hangupInProgress=false;}
+ }
+ if(req.method==='POST'&&url.pathname==='/api/resume'){store.stopped=false;await persist();return json(res,200,{ok:true});}
+ if(req.method==='DELETE'&&url.pathname==='/api/data'){if([...calls.values()].some(c=>!c.ended))return json(res,409,{error:'End the active call first.'});store.cases=[];store.trash=[];store.events=[];calls.clear();await persist();return json(res,200,{ok:true});}
+ if(req.method==='POST'&&url.pathname==='/api/trial'){if(trialBusy)return json(res,409,{error:'A local trial is already running'});trialBusy=true;awake();try{await loadModel();const ct=req.headers['content-type']||'';let text;if(ct.startsWith('application/json'))text=String((await parse(req)).text||'').trim().slice(0,1000);else text=await transcribe(await body(req),{format:'audio'});if(!text)return json(res,400,{error:'No speech recognized. Try a longer phrase.'});const answer=await reply([{role:'user',content:text}]);const audio=await synthesize(answer);return json(res,200,{text,answer,audio:wav(decodeMuLaw(audio)).toString('base64')});}finally{trialBusy=false;await release();}}
+ if(url.pathname.startsWith('/api/'))return json(res,404,{error:'Not found'});
+ if(req.method!=='GET')return json(res,405,{error:'Method not allowed'});const route=url.pathname==='/'?'index.html':url.pathname.slice(1);if(!['index.html','app.js','phone-format.js','style.css','favicon.ico','favicon.svg','favicon.png','apple-touch-icon.png'].includes(route))return json(res,404,{error:'Not found'});const file=join(root,'public',route);const headers={'content-type':{'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon'}[extname(file)],'cache-control':'no-store','x-content-type-options':'nosniff','content-security-policy':"default-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'"};if(url.pathname==='/'||url.pathname==='/index.html'){let key=sid(req);if(!key||!sessions.has(key)){key=crypto.randomUUID();sessions.set(key,{user:'operator',last:Date.now()});}headers['set-cookie']=`sid=${key}; Path=/; Max-Age=2592000; SameSite=Lax`;}res.writeHead(200,headers);res.end(await readFile(file));
+ }catch(e){console.error('Request handler error:',e);if(!res.headersSent)json(res,e.status||500,{error:e.message||'Request failed'});else res.end();}});
+const webhook=http.createServer(async(req,res)=>{try{if(req.method!=='POST')return json(res,404,{error:'Not found'});const url=new URL(req.url,'http://localhost');if(!['/twilio/voice/incoming','/twilio/voice/outbound','/twilio/voice/status'].includes(url.pathname))return json(res,404,{error:'Not found'});const params=Object.fromEntries(new URLSearchParams((await body(req,64000)).toString()));if(!signature(req,params))return json(res,403,{error:'Invalid Twilio signature'});if(params.AccountSid!==process.env.TWILIO_ACCOUNT_SID)return json(res,403,{error:'Wrong account'});
+ if(url.pathname==='/twilio/voice/incoming'){if(store.stopped)return twiml(res,'<Hangup/>');const c={id:crypto.randomUUID(),caseId:null,phone:params.From||'Unknown',label:'Inbound: '+(params.From||'Unknown'),startedAt:new Date().toISOString(),nonce:crypto.randomBytes(32).toString('hex'),status:'in-progress',ended:false,transcript:[],direction:'inbound'};c.sid=params.CallSid;calls.set(c.id,c);audit('INBOUND_CALL_RECEIVED',c.phone);const wsUrl=publicBase().replace(/^https:/,'wss:')+'/twilio/media';return twiml(res,`<Connect><Stream url="${xml(wsUrl)}"><Parameter name="id" value="${xml(c.id)}"/><Parameter name="nonce" value="${c.nonce}"/></Stream></Connect><Hangup/>`);}const c=calls.get(url.searchParams.get('id'));if(!c||c.ended||store.stopped)return twiml(res,'<Hangup/>');if(c.sid&&c.sid!==params.CallSid)return json(res,403,{error:'Wrong call'});if(!c.sid)c.sid=params.CallSid;
+ if(url.pathname==='/twilio/voice/status'){if(!applyCarrierStatus(c,params.CallStatus,params.SequenceNumber))return json(res,200,{ok:true,ignored:true});const dur=Number(params.CallDuration||params.Duration||0);let reason='';const hasFullMailbox=c.transcript?.some(t=>/\bmailbox\s+is\s+full\b/i.test(t.text));if(c.status==='busy')reason='Line busy / call rejected by remote carrier';else if(c.status==='no-answer')reason='No answer from remote number';else if(c.status==='failed')reason='Call failed (inactive or invalid number)';else if(c.status==='canceled')reason='Call was canceled';else if(hasFullMailbox)reason='Remote mailbox is full ('+(dur?dur+'s':c.status)+')';else if(c.status==='completed'&&dur<=2&&(!c.transcript||c.transcript.length===0))reason='Line disconnected immediately by remote carrier (inactive or shut down number)';else reason='Call ended ('+(dur?dur+'s':c.status)+')';broadcast(c.id,{type:'status',status:c.status,reason,duration:dur});if(['completed','failed','busy','no-answer','canceled'].includes(c.status)){c.ended=true;c.reason=reason;c.cancelVoicemail?.();c.voice?.close();c.ws?.close();broadcast(c.id,{type:'ended',status:c.status,reason,duration:dur});await logCallSummary(c);await release();if(hasFullMailbox)purgeFullMailboxCase(c.caseId,'Remote mailbox full');checkQueueAdvance(c);}audit('CALL_STATUS',c.status+(reason?': '+reason:''));return json(res,200,{ok:true});}
+ // Connect the called party directly to the AI stream. Do not Dial the same target again.
+ const wsUrl=publicBase().replace(/^https:/,'wss:')+'/twilio/media';return twiml(res,`<Connect><Stream url="${xml(wsUrl)}"><Parameter name="id" value="${xml(c.id)}"/><Parameter name="nonce" value="${c.nonce}"/></Stream></Connect><Hangup/>`);
+ }catch(e){json(res,500,{error:'Webhook failed'});audit('WEBHOOK_ERROR');}});
+const mediaWss=new WebSocketServer({noServer:true,maxPayload:64000});
+webhook.on('upgrade',(req,socket,head)=>{if(!['/twilio/media','/twilio/media/'].includes(req.url)||!(signature(req)||signature(req,{},true)||signature(req,{},false,true)||signature(req,{},true,true))){audit('MEDIA_HANDSHAKE_REJECTED','Invalid path or signature');socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}mediaWss.handleUpgrade(req,socket,head,ws=>mediaWss.emit('connection',ws));});
+mediaWss.on('connection',ws=>{let c;const deadline=setTimeout(()=>ws.close(1008,'Start required'),5000);ws.on('error',()=>{});ws.on('message',raw=>{try{const msg=JSON.parse(raw.toString());if(msg.event==='start'){if(c)return ws.close(1008,'Duplicate start');const p=msg.start?.customParameters||{};c=calls.get(p.id);if(!c||c.ended||c.ws||store.stopped||p.nonce!==c.nonce||msg.start.callSid!==c.sid||msg.start.accountSid!==process.env.TWILIO_ACCOUNT_SID||msg.start.mediaFormat?.encoding!=='audio/x-mulaw'||msg.start.mediaFormat?.sampleRate!==8000||msg.start.mediaFormat?.channels!==1){c=null;return ws.close(1008,'Call not authorized');}clearTimeout(deadline);c.ws=ws;c.streamSid=msg.start.streamSid;applyCarrierStatus(c,'in-progress');c.voicemailGate=new VoicemailGate({silenceMs:4200,beepMs:160,afterBeepMs:400,quietThreshold:750});c.voice=new VoiceSession({profile:c.profile,send:e=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({...e,streamSid:c.streamSid}));},broadcast:e=>broadcast(c.id,e),onVoicemail:(text,options)=>handleVoicemail(c,ws,text,options),onGoodbye:async()=>{if(c.operatorControl){broadcast(c.id,{type:'status',status:'Operator control is on; staying on the line instead of hanging up'});return;}await new Promise(r=>setTimeout(r,1500));if(c.voicemailCompleted){if(c.voicemailGate&&c.voicemailGate.speechMs>=1500)audit('VOICEMAIL_OVERLAPPED','Carrier audio overlapped the voicemail message; delivery unconfirmed');const quietDeadline=Date.now()+8000;while(!c.ended&&Date.now()<quietDeadline&&!(c.voicemailGate&&c.voicemailGate.quietMs>=2500))await new Promise(r=>setTimeout(r,200));}await endCall(c, `${c.profile?.name || "Arthur"} finished speaking; call completed`);},onSilenceTimeout:async()=>{if(c.operatorControl)return;audit('CALL_SILENCE_AUTO_HANGUP',`${c.phone}: 15s caller silence`);await endCall(c,'Caller silent for 15s; auto-hung up');},onTelephonyToneTimeout:async()=>{audit('CALL_DIALTONE_AUTO_HANGUP',`${c.phone}: continuous dial tone detected`);await endCall(c,'Dial tone detected on answered line; auto-hung up');},onError:e=>{audit('VOICE_ERROR',e.name==='AbortError'?'Interrupted':'Speech engine failed');}});audit('AI_STREAM_CONNECTED');broadcast(c.id,{type:'status',status:'in-progress',mode:'ai'});if(c.direction==='inbound'){c.voice.startGreeting("Hello, this is Arthur. Who's calling?",1500);}else if(c.directVoicemail){handleVoicemail(c,ws,"Direct voicemail mode",{requireBeep:false});}else{c.voice.startGreeting(c.profile?.greeting||getRandomGreeting());}}
+
+ else if(c&&msg.event==='media'&&msg.media?.track==='inbound'){const b=Buffer.from(msg.media.payload||'','base64');if(b.length<=8000){c.voicemailGate.feed(b);c.voicemailListener?.();c.voice?.receive(b);}}
+ else if(c&&msg.event==='mark')c.voice?.markPlayed(msg.mark?.name);else if(msg.event==='stop')ws.close();}catch{ws.close(1008,'Invalid message');}});
+ ws.on('close',()=>{clearTimeout(deadline);if(c){c.cancelVoicemail?.();c.voice?.close();c.voice=null;c.ws=null;if(!c.ended){c.status='audio-disconnected';broadcast(c.id,{type:'status',status:c.status});}void release();}});
+});
+const monitorWss=new WebSocketServer({noServer:true,maxPayload:16000});
+server.on('upgrade',(req,socket,head)=>{const url=new URL(req.url,'http://localhost');if(url.pathname!=='/monitor'||!auth(req)||!validOrigin(req)||!calls.has(url.searchParams.get('id'))){socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}monitorWss.handleUpgrade(req,socket,head,ws=>monitorWss.emit('connection',ws,req,url.searchParams.get('id')));});
+monitorWss.on('connection',(ws,req,callId)=>{const m={ws,sid:sid(req),callId};monitors.add(m);const current=calls.get(callId);ws.send(JSON.stringify({type:'snapshot',...callSnapshot(current),transcript:current.transcript||[],queue:getQueueSnapshot()}));ws.on('error',()=>{});ws.on('close',()=>{monitors.delete(m);const c=calls.get(callId);if(c?.voice?.mode==='human'&&![...monitors].some(x=>x.callId===callId))c.voice.setMode('paused');});ws.on('message',raw=>{try{if(!sessions.has(m.sid))return ws.close();sessions.get(m.sid).last=Date.now();const msg=JSON.parse(raw.toString()),c=calls.get(callId);if(msg.type==='microphone'&&c?.voice){const b=Buffer.from(msg.payload||'','base64');if(b.length<=4096)c.voice.operatorAudio(b);}}catch{ws.close(1008);}});});
+const expiry=setInterval(()=>{const now=Date.now();for(const[key,s]of sessions)if(now-s.last>2592000000){sessions.delete(key);for(const m of monitors)if(m.sid===key)m.ws.close();}void release();},60000);expiry.unref();
+// Build missing memories from existing saved notes; no calls are placed.
+void (async()=>{for(const item of [...store.cases,...store.trash]){if(item.callNotes?.length)await refreshCaseMemory(item);}})();
+server.listen(Number(process.env.PORT||8787),'127.0.0.1',()=>console.log('Dashboard: http://127.0.0.1:'+Number(process.env.PORT||8787)));
+webhook.listen(Number(process.env.WEBHOOK_PORT||8788),'127.0.0.1',()=>console.log('Twilio listener ready (signature required)'));
+let shutting=false;async function shutdown(){if(shutting)return;shutting=true;clearInterval(expiry);const wasStopped=store.stopped;store.stopped=true;const results=await Promise.allSettled([...calls.values()].filter(c=>!c.ended).map(c=>endCall(c,'Dashboard shut down')));if(results.some(r=>r.status==='rejected'))console.error('A Twilio call could not be ended; check Twilio Console.');for(const c of calls.values())c.voice?.close();sessions.clear();if(caffeinate){caffeinate.kill();caffeinate=null;}modelLoaded=false;store.stopped=wasStopped;await persist();await persistQueue;server.close();webhook.close();for(const m of monitors)m.ws.close();process.exit(0);}
+process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);

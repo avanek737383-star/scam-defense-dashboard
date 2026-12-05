@@ -1,0 +1,1730 @@
+const $=s=>document.querySelector(s),esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let active=null,ws=null,audioContext=null,listening=true,playTimes={},nodes=new Set(),trialRecorder=null,trialStream=null,trialUrl=null,ringbackTimer=null,wakeLock=null,reconnectTimer=null;
+let currentWagonIndex=0,savedCases=[],twilioConfigured=false,systemStopped=false,calling=false,wagonSignature="",lastRemovedCase=null,editingCaseId=null,scrollIntent=0,restoredLastCall=false,lastCallSnapshot=null;
+let audioEnabled=false,monitorGain=null,monitorAnalyser=null,audioResumePromise=null,lastAudioAt=0,lastScheduledAt=0,lastMonitorMessageAt=0,personaName="Arthur";
+const caseRepeatCounts=new Map(),caseDirectVm=new Map(),settingsSyncTimers=new Map(),settingsSyncSeq=new Map();
+try{
+  const rep=JSON.parse(localStorage.getItem('scam_repeat_counts_v1')||'{}');
+  for(const[k,v]of Object.entries(rep))caseRepeatCounts.set(k,Number(v)||1);
+  const vm=JSON.parse(localStorage.getItem('scam_direct_vm_v1')||'{}');
+  for(const[k,v]of Object.entries(vm))caseDirectVm.set(k,Boolean(v));
+}catch{}
+function savePersistentSettings(){
+  try{
+    localStorage.setItem('scam_repeat_counts_v1',JSON.stringify(Object.fromEntries(caseRepeatCounts)));
+    localStorage.setItem('scam_direct_vm_v1',JSON.stringify(Object.fromEntries(caseDirectVm)));
+  }catch{}
+}
+let repeatQueue={caseId:null,total:1,remaining:0,directVoicemail:false,timer:null};
+let activeDuoPartnerId=null,voicemailWaitStart=null;
+
+function syncStepperEditability(){
+  const mobile=window.innerWidth<=800;
+  document.querySelectorAll('.step-count-input').forEach(el=>{
+    el.readOnly=mobile;
+    el.tabIndex=mobile?-1:0;
+  });
+}
+function updateCaseSettingsDom(id){
+  const val=getRepeatCount(id),vm=isDirectVm(id);
+  document.querySelectorAll(`.step-count[data-id="${id}"]`).forEach(el=>{
+    if(el.tagName==='INPUT'){
+      if(document.activeElement!==el)el.value=String(val);
+    }else{
+      el.textContent=val;
+    }
+  });
+  document.querySelectorAll(`.vm-mode-btn[data-id="${id}"]`).forEach(el=>{
+    el.textContent=vm?"📼 Direct VM: ON":"📼 Direct VM: OFF";
+    el.classList.toggle("active",vm);
+  });
+}
+function syncCaseSettingsToServer(id){
+  const repeatCount=getRepeatCount(id),directVoicemail=isDirectVm(id);
+  const item=savedCases.find(c=>c.id===id);
+  if(item){item.repeatCount=repeatCount;item.directVoicemail=directVoicemail;}
+  const prevTimer=settingsSyncTimers.get(id);
+  if(prevTimer)clearTimeout(prevTimer);
+  const seq=(settingsSyncSeq.get(id)||0)+1;
+  settingsSyncSeq.set(id,seq);
+  const timer=setTimeout(()=>{
+    settingsSyncTimers.delete(id);
+    void api('/api/cases/'+encodeURIComponent(id)+'/settings',{method:'PATCH',body:JSON.stringify({repeatCount,directVoicemail})}).then(updated=>{
+      if(settingsSyncSeq.get(id)!==seq||!updated)return;
+      if(updated.repeatCount!==undefined)caseRepeatCounts.set(id,Number(updated.repeatCount)||1);
+      if(updated.directVoicemail!==undefined)caseDirectVm.set(id,Boolean(updated.directVoicemail));
+      savePersistentSettings();
+      updateCaseSettingsDom(id);
+    }).catch(()=>{});
+  },120);
+  settingsSyncTimers.set(id,timer);
+}
+function getRepeatCount(id){
+  const isVm=isDirectVm(id);
+  const count=caseRepeatCounts.get(id);
+  if(isVm){
+    const val=count||2;
+    return val%2!==0?Math.min(40,val+1):val;
+  }
+  return count||1;
+}
+function setRepeatCount(id,n,{sync=true}={}){
+  const isVm=isDirectVm(id);
+  const min=isVm?2:1;
+  const parsed=Number(n);
+  n=Number.isFinite(parsed)?Math.round(parsed):min;
+  let val=Math.min(40,Math.max(min,n));
+  if(isVm&&val%2!==0){
+    const old=caseRepeatCounts.get(id)||2;
+    val=n<old?Math.max(2,val-1):Math.min(40,val+1);
+  }
+  caseRepeatCounts.set(id,val);
+  savePersistentSettings();
+  updateCaseSettingsDom(id);
+  if(sync)syncCaseSettingsToServer(id);
+}
+function isDirectVm(id){return Boolean(caseDirectVm.get(id));}
+function toggleDirectVm(id){
+  const next=!isDirectVm(id);
+  caseDirectVm.set(id,next);
+  if(next){
+    const cur=caseRepeatCounts.get(id)||2;
+    const evenVal=cur<2?2:(cur%2!==0?Math.min(40,cur+1):cur);
+    setRepeatCount(id,evenVal,{sync:false});
+  }else{
+    const cur=caseRepeatCounts.get(id)||1;
+    setRepeatCount(id,cur,{sync:false});
+  }
+  savePersistentSettings();
+  updateCaseSettingsDom(id);
+  syncCaseSettingsToServer(id);
+  if(repeatQueue.caseId===id){
+    repeatQueue.directVoicemail=next;
+  }
+  updateQueueUI();
+}
+
+function censorProfanity(text){
+  if(!text)return '';
+  const profanities=[
+    /\b(f+)(u+)(c+)(k+)(?:ing|ers?|ed|s)?\b/gi,
+    /\b(s+)(h+)(i+)(t+)(?:ty|ting|ters?|ted|s)?\b/gi,
+    /\b(b+)(i+)(t+)(c+)(h+)(?:es|y|ing)?\b/gi,
+    /\b(a+)(s+)(s+)(h+)(o+)(l+)(e+)(?:s)?\b/gi,
+    /\b(b+)(a+)(s+)(t+)(a+)(r+)(d+)(?:s)?\b/gi,
+    /\b(d+)(a+)(m+)(n+)(?:ed|ing)?\b/gi,
+    /\b(c+)(u+)(n+)(t+)(?:s)?\b/gi,
+    /\b(d+)(i+)(c+)(k+)(?:s|heads?)?\b/gi,
+    /\b(p+)(u+)(s+)(s+)(y+)(?:ies)?\b/gi,
+    /\b(c+)(o+)(c+)(k+)(?:s|suckers?)?\b/gi,
+    /\b(m+)(o+)(t+)(h+)(e+)(r+)(f+)(u+)(c+)(k+)(?:ers?|ing)?\b/gi
+  ];
+  let censored=String(text);
+  for(const regex of profanities){
+    censored=censored.replace(regex,m=>{
+      if(m.length<=2)return m[0]+'*';
+      return m[0]+'*'.repeat(m.length-2)+m[m.length-1];
+    });
+  }
+  return censored;
+}
+
+function isVoicemailText(text){
+  if(!text)return false;
+  return /\b(?:voicemail|mailbox|record(?:ing)? your (?:message|name)|at the tone|leave a (?:message|detailed message|short message)|not available to take your call|after the beep|after the tone|forwarded to (?:an )?automated|tone to leave|press \d to|please hang up|call back later|remote mailbox is full|mailbox is full|busy|not here|in a meeting|call you (?:right )?back)\b/i.test(text);
+}
+
+function isRedditCase(c){return Boolean(c&&(c.fromReddit||c.source==='reddit'||/\breddit\b/i.test(`${c.label||''} ${c.reason||''}`)));}
+
+let lastCalledCase=null;
+function updateActiveCaseBar(item){
+  const pill=$('#active-case-bar-pill');
+  if(!item){
+    if(pill)pill.hidden=true;
+    return;
+  }
+  lastCalledCase=item;
+  if(!pill)return;
+  pill.hidden=false;
+  const phoneEl=$('#bar-case-phone'),labelEl=$('#bar-case-label');
+  if(phoneEl){
+    phoneEl.textContent=ScamPhoneFormat.display(item.phone);
+    phoneEl.classList.toggle('is-reddit',isRedditCase(item));
+  }
+  if(labelEl)labelEl.textContent=item.label?`(${item.label})`:'';
+  const delBtn=$('#bar-case-del');
+  if(delBtn)delBtn.dataset.id=item.id;
+}
+
+function updateQueueUI(queueData){
+  if(queueData){
+    if(queueData.active===false){
+      repeatQueue.remaining=0;
+    }else{
+      repeatQueue.total=queueData.total||repeatQueue.total;
+      repeatQueue.remaining=queueData.remaining!==undefined?queueData.remaining:repeatQueue.remaining;
+      if(queueData.caseId)repeatQueue.caseId=queueData.caseId;
+      if(queueData.directVoicemail!==undefined)repeatQueue.directVoicemail=queueData.directVoicemail;
+    }
+  }
+  const cancelBtn=$('#cancel-queue'),queueCount=$('#queue-count');
+  if(cancelBtn){
+    if(repeatQueue.remaining>0){
+      cancelBtn.hidden=false;
+      if(queueCount)queueCount.textContent=repeatQueue.remaining;
+    }else{
+      cancelBtn.hidden=true;
+    }
+  }
+  const switchBtn=$('#switch-to-live-ai');
+  if(switchBtn){
+    const current=active?callViews.get(active):null;
+    const isVm=Boolean(current?.directVoicemail||repeatQueue.directVoicemail);
+    switchBtn.hidden=!(active&&isVm);
+  }
+}
+
+const callViews=new Map(),endedCallIds=new Set();
+try{const storedSound=localStorage.getItem('scam-monitor-sound');audioEnabled=storedSound?storedSound==='on':window.matchMedia('(hover: hover) and (pointer: fine)').matches;}catch{}
+
+async function requestWakeLock(){if('wakeLock' in navigator){try{if(!wakeLock||wakeLock.released){wakeLock=await navigator.wakeLock.request('screen');wakeLock.addEventListener('release',()=>{wakeLock=null;updateWakeLockUI();});updateWakeLockUI();}}catch{updateWakeLockUI();}}}
+function releaseWakeLock(){if(wakeLock){wakeLock.release().catch(()=>{});wakeLock=null;updateWakeLockUI();}}
+function updateWakeLockUI(){const el=$('#wake-lock-pill');if(!el)return;if(wakeLock&&!wakeLock.released){el.textContent='☀️ Screen Kept Awake';el.className='pill-awake';el.title='Screen Wake Lock is active. Display will stay on while viewing this dashboard.';}else{el.textContent='🌙 Screen Normal';el.className='pill-sleep';el.title='Tap to keep display awake.';}}
+async function api(path,options={}){
+  const r=await fetch(path,{headers:{'content-type':'application/json'},...options});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){
+    if(r.status===401){
+      const reauthed=await fetch('/').then(()=>true).catch(()=>false);
+      if(reauthed){
+        const retry=await fetch(path,{headers:{'content-type':'application/json'},...options});
+        const retryD=await retry.json().catch(()=>({}));
+        if(retry.ok)return retryD;
+      }
+    }
+    throw new Error(d.error||d.message||(r.status?`Request failed (${r.status} ${r.statusText})`:'Request failed'));
+  }
+  return d;
+}
+function message(text,isError=false,{undoCase=null}={}){
+  const el=$('#message');if(!el)return;el.textContent=text;el.style.color=isError?'var(--red)':'var(--lime)';
+  lastRemovedCase=undoCase;$('#undo-remove').hidden=!undoCase;
+}
+async function action(fn){try{await fn();}catch(e){message(e.message,true);}}
+function formatStatus(status){if(status==='ringing')return '🔔 Calling remote party…';if(status==='queued')return '⏳ Queued with carrier…';if(status==='initiated')return '📞 Initiating call…';if(status==='in-progress')return '🟢 Connected & listening';if(status==='audio-connecting')return 'Connected; opening live audio…';if(status==='dialing')return 'Dialing';if(status==='completed')return 'Call completed.';return status||'';}
+
+function normalizePhone(raw){
+  if(!raw)return'';
+  let s=String(raw).trim().replace(/^(?:tel|callto):/i,'');
+  s=s.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g,'');
+  s=s.replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g,' ');
+  s=s.replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g,'-');
+  s=s.replace(/[.\s\-]+$/,'');
+  const hasPlus=/^\s*\+/.test(s),digits=s.replace(/\D/g,'');
+  if(!digits)return'';
+  if(hasPlus)return'+'+digits;
+  if(digits.length===10&&/^[2-9]/.test(digits))return'+1'+digits;
+  if(digits.length===11&&digits.startsWith('1'))return'+'+digits;
+  if(digits.length>=8&&digits.length<=15)return'+'+digits;
+  return digits;
+}
+
+const expandedMemories=new Set();
+document.addEventListener('toggle',event=>{
+  const el=event.target;
+  if(!el.matches?.('.case-memory')||el.closest('[data-clone]'))return;
+  if(el.open)expandedMemories.add(el.dataset.id);else expandedMemories.delete(el.dataset.id);
+  // Keep carousel copies in sync so a hidden open copy cannot keep the row tall.
+  for(const copy of document.querySelectorAll('.case-memory')){
+    if(copy!==el&&copy.dataset.id===el.dataset.id&&copy.open!==el.open)copy.open=el.open;
+  }
+},true);
+function renderWagon(){
+  const track=$('#wagon-track');
+  if(!track)return;
+  const mobile=window.innerWidth<=800;
+  const structuralCases=savedCases.map(({repeatCount,directVoicemail,...rest})=>rest);
+  const signature=JSON.stringify([structuralCases,twilioConfigured,systemStopped]);
+  if(signature===wagonSignature){
+    for(const c of savedCases)updateCaseSettingsDom(c.id);
+    syncStepperEditability();
+    return;
+  }
+  wagonSignature=signature;
+  if(!savedCases.length){
+    track.innerHTML='<div class="empty small"><p class="muted">No cases saved yet. Add a target at the bottom.</p></div>';
+    if($('#wagon-prev'))$('#wagon-prev').disabled=true;
+    if($('#wagon-next'))$('#wagon-next').disabled=true;
+    return;
+  }
+  if($('#wagon-prev'))$('#wagon-prev').disabled=savedCases.length<=1;
+  if($('#wagon-next'))$('#wagon-next').disabled=savedCases.length<=1;
+  if(currentWagonIndex>=savedCases.length)currentWagonIndex=savedCases.length-1;
+  if(currentWagonIndex<0)currentWagonIndex=0;
+  const cards=savedCases.map((c,i)=>({c,i}));
+  const slots=savedCases.length>1?[{...cards.at(-1),clone:true},...cards,{...cards[0],clone:true}]:cards;
+  track.innerHTML=slots.map(({c,i,clone=false})=>{
+    const reddit=isRedditCase(c);
+    return `
+    <div class="wagon-card ${i===currentWagonIndex?'active':''} ${reddit?'is-reddit':''}" data-index="${i}" data-id="${c.id}" ${clone?'data-clone="true" inert aria-hidden="true"':''}>
+      <div class="wagon-header">
+        <strong class="wagon-title">${esc(c.label)}</strong>
+        <div class="wagon-header-meta">
+          ${reddit?'<span class="reddit-badge">Reddit</span>':''}
+          ${c.pitchObserved?'<span class="pitch-badge">Pitch observed</span>':''}
+          <button type="button" class="case-del" data-id="${c.id}" title="Move to Inactive numbers">✕</button>
+        </div>
+      </div>
+      <div class="wagon-phone">${esc(ScamPhoneFormat.display(c.phone))}</div>
+      <div class="wagon-reason">${esc(c.reason||'No extra context')}</div>
+      <div class="wagon-action">
+        <button type="button" class="wagon-call-btn" data-id="${c.id}" ${!twilioConfigured||systemStopped?'disabled':''}>📞 Call Target</button>
+        ${c.masterSummary?.text?`<details class="case-memory" data-id="${esc(c.id)}" ${expandedMemories.has(c.id)?'open':''}>
+          <summary>Post-call summary (local only)</summary>
+          <div class="case-memory-body"><p>${esc(c.masterSummary.text)}</p><span class="muted">AI-generated post-call notes · Local only; not sent to the AI</span></div>
+        </details>`:''}
+        <div class="wagon-config-row">
+          <div class="call-stepper" title="Number of calls to place (1–40)">
+            <button type="button" class="step-btn step-dec" data-id="${c.id}">-</button>
+            <input type="text" inputmode="numeric" pattern="[0-9]*" class="step-count step-count-input" data-id="${c.id}" value="${getRepeatCount(c.id)}" aria-label="Number of calls to place" ${mobile||clone?'readonly tabindex="-1"':''}>
+            <button type="button" class="step-btn step-inc" data-id="${c.id}">+</button>
+          </div>
+          <button type="button" class="vm-mode-btn ${isDirectVm(c.id)?'active':''}" data-id="${c.id}" title="Toggle Direct Voicemail Mode">
+            📼 Direct VM: ${isDirectVm(c.id)?'ON':'OFF'}
+          </button>
+        </div>
+        <button type="button" class="case-edit text-button" data-id="${c.id}">Edit case</button>
+      </div>
+    </div>
+  `;}).join('');
+  scrollWagon('instant');
+  updateWagonSelection();
+}
+
+function setWagonIndex(idx){
+  if(!savedCases.length)return;
+  currentWagonIndex=((idx%savedCases.length)+savedCases.length)%savedCases.length;
+  updateWagonSelection();
+  scrollWagon();
+}
+
+function getCardCenterOffset(track,card){
+  return card.getBoundingClientRect().left-track.getBoundingClientRect().left+track.scrollLeft-(track.clientWidth-card.offsetWidth)/2;
+}
+
+function scrollWagon(behavior='smooth'){
+  const track=$('#wagon-track'),card=track?.querySelector(`.wagon-card[data-index="${currentWagonIndex}"]:not([data-clone])`);
+  if(!card||!track.clientWidth)return;
+  // Scroll only this horizontal container; never move the document during refresh.
+  track.scrollTo({left:getCardCenterOffset(track,card),behavior});
+}
+
+let currentTrashIndex=0,savedTrash=[],trashSignature="";
+function renderTrashTrack(){
+  const track=$('#trash-track');
+  if(!track)return;
+  const signature=JSON.stringify(savedTrash);
+  if(signature===trashSignature)return;
+  trashSignature=signature;
+  if(!savedTrash.length){
+    track.innerHTML='<div class="empty small"><p class="muted">No inactive numbers in recycle bin.</p></div>';
+    if($('#trash-prev'))$('#trash-prev').disabled=true;
+    if($('#trash-next'))$('#trash-next').disabled=true;
+    return;
+  }
+  if($('#trash-prev'))$('#trash-prev').disabled=savedTrash.length<=1;
+  if($('#trash-next'))$('#trash-next').disabled=savedTrash.length<=1;
+  if(currentTrashIndex>=savedTrash.length)currentTrashIndex=savedTrash.length-1;
+  if(currentTrashIndex<0)currentTrashIndex=0;
+  const cards=savedTrash.map((c,i)=>({c,i}));
+  const slots=savedTrash.length>1?[{...cards.at(-1),clone:true},...cards,{...cards[0],clone:true}]:cards;
+  track.innerHTML=slots.map(({c,i,clone=false})=>{
+    const reddit=isRedditCase(c);
+    return `
+    <div class="wagon-card trash-card ${i===currentTrashIndex?'active':''} ${reddit?'is-reddit':''}" data-trash-index="${i}" data-id="${c.id}" ${clone?'data-clone="true" inert aria-hidden="true"':''}>
+      <div class="wagon-header">
+        <strong class="wagon-title">${esc(c.label)}</strong>
+        <div class="wagon-header-meta">
+          ${reddit?'<span class="reddit-badge">Reddit</span>':''}
+          ${c.pitchObserved?'<span class="pitch-badge">Pitch observed</span>':''}
+          <span class="trash-badge">Inactive</span>
+        </div>
+      </div>
+      <div class="wagon-phone muted-phone">${esc(ScamPhoneFormat.display(c.phone))}</div>
+      <div class="wagon-reason">${esc(c.reason||'Verified disconnected or dead')}</div>
+      <div class="wagon-action">
+        <div class="trash-controls-row">
+          <button type="button" class="trash-restore wagon-restore-btn" data-id="${c.id}" title="Restore to active cases">↩ Restore</button>
+          <button type="button" class="trash-del wagon-purge-btn" data-id="${c.id}" title="Delete permanently">🗑 Delete</button>
+        </div>
+      </div>
+    </div>
+  `;}).join('');
+  scrollTrash('instant');
+}
+
+function setTrashIndex(idx){
+  if(!savedTrash.length)return;
+  currentTrashIndex=((idx%savedTrash.length)+savedTrash.length)%savedTrash.length;
+  updateTrashSelection();
+  scrollTrash();
+}
+
+function scrollTrash(behavior='smooth'){
+  const track=$('#trash-track'),card=track?.querySelector(`.wagon-card[data-trash-index="${currentTrashIndex}"]:not([data-clone])`);
+  if(!card||!track.clientWidth)return;
+  track.scrollTo({left:getCardCenterOffset(track,card),behavior});
+}
+
+function updateTrashSelection(){
+  $('#trash-track')?.querySelectorAll('.wagon-card').forEach(card=>card.classList.toggle('active',Number(card.dataset.trashIndex)===currentTrashIndex));
+}
+const renderedMarkup=new Map();
+function updateHTML(selector,html){const el=$(selector);if(el&&renderedMarkup.get(selector)!==html){el.innerHTML=html;renderedMarkup.set(selector,html);}}
+
+function hasUnclosedQuotes(value){
+  let openQuote=null;
+  for(const ch of String(value||'')){
+    if(ch==='“'){if(openQuote!==null)return true;openQuote='“';}
+    else if(ch==='”'){if(openQuote===null)return true;openQuote=null;}
+    else if(ch==='"'){
+      if(openQuote===null)openQuote='"';
+      else if(openQuote==='"')openQuote=null;
+      else return true;
+    }
+  }
+  return openQuote!==null;
+}
+function contextProblem(value){
+  const text=String(value||'').trim();
+  if(!text)return 'Add case context before calling: describe the message, offer, prize, or problem.';
+  if(/(?:https?:\/\/|ftp:\/\/|www\.)\S+|(?:^|[\s(])(?:[a-z\d-]+\.)+(?:com|org|net|io|co|gov|edu|info|biz|xyz|uk|us|ca|app|online|site|link)(?:\b|\/)/i.test(text))return 'Describe the situation in words instead of pasting links into the case context.';
+  if(hasUnclosedQuotes(text))return 'Unclosed quote in case context: close "..." quotes around exact error messages (relayed only when asked).';
+  return null;
+}
+function updateContextHint(value){
+  const hint=$('#case-context-hint');if(!hint)return;
+  const text=String(value||'').trim();
+  const problem=text?contextProblem(text):null;
+  hint.hidden=!problem;
+  hint.textContent=problem||'';
+}
+function showCallState(c){
+  const previous=callViews.get(c.id);
+  if(previous&&Number(c.revision||0)<Number(previous.revision||0))return;
+  const next={...previous,...c};callViews.set(c.id,next);
+  if(next.profile){
+    personaName=next.profile.name;
+    const charEl=$('#character-label');
+    if(charEl)charEl.textContent=`${next.profile.name} · ${next.profile.voice}`;
+  }
+  const status=next.callStatus||next.status;
+  const isMailboxFull=/\bmailbox\s+is\s+full\b/i.test(next.reason||'')||/\bremote mailbox is full\b/i.test(next.reason||'');
+  const sessEl=$('#session-pill');
+  if(sessEl){
+    if(next.ended){
+      sessEl.textContent=isMailboxFull?'Mailbox Full':'Call ended';
+      sessEl.className=isMailboxFull?'pill amber':'pill slate';
+    }else if(status==='ringing'){
+      sessEl.textContent='Ringing';
+      sessEl.className='pill amber';
+    }else if(status==='in-progress'||status==='Connected'){
+      sessEl.textContent=next.duo?'Duo Live':'Connected';
+      sessEl.className='pill ready';
+    }else if(['queued','initiated','dialing'].includes(status)){
+      sessEl.textContent='Connecting';
+      sessEl.className='pill slate';
+    }else{
+      sessEl.textContent='Preparing';
+      sessEl.className='pill slate';
+    }
+  }
+  const callStatusEl=$('#call-status');
+  if(callStatusEl){
+    if(next.ended){
+      callStatusEl.textContent=next.reason||'Call ended.';
+    }else if(status==='in-progress'){
+      const isDuo = Boolean(next.duo||activeDuoPartnerId);
+      const duoPrefix = isDuo ? '🟢 Duo Live · ' : '';
+      callStatusEl.textContent=`${duoPrefix}Connected${next.activity?' · '+next.activity:' · Listening'}`;
+    }else{
+      const isDuo = Boolean(next.duo||activeDuoPartnerId);
+      const duoPrefix = isDuo ? 'Duo · ' : '';
+      callStatusEl.textContent=`${duoPrefix}${formatStatus(status)}`;
+    }
+  }
+  if(status==='ringing')startRingback();else if(status==='in-progress'||next.ended)stopRingback();
+  if(next.caseId){
+    const item=savedCases.find(s=>s.id===next.caseId)||(next.phone?{id:next.caseId,phone:next.phone,label:next.label||''}:null);
+    if(item)updateActiveCaseBar(item);
+  }else if(next.phone){
+    updateActiveCaseBar({id:next.id,phone:next.phone,label:next.label||''});
+  }
+  updateAudioHealth();
+  updateQueueUI();
+  updateDuoUI();
+}
+function updateDuoUI(){
+  const switchBtn=$('#switch-duo');
+  if(!switchBtn)return;
+  const hasPartner=Boolean(active&&activeDuoPartnerId&&!endedCallIds.has(activeDuoPartnerId));
+  switchBtn.hidden=!hasPartner;
+  if(hasPartner){
+    switchBtn.textContent='🔁 Switch Duo Line';
+  }
+}
+function switchToDuoPartner(reason='Switched Duo Line'){
+  if(!activeDuoPartnerId||endedCallIds.has(activeDuoPartnerId))return false;
+  const oldActive=active;
+  const newActive=activeDuoPartnerId;
+  activeDuoPartnerId=oldActive;
+  active=newActive;
+  message(`${reason} — now monitoring partner line`);
+  disconnect();
+  $('#transcript')?.replaceChildren();
+  connect();
+  updateDuoUI();
+  void refresh();
+  return true;
+}
+function checkDuoStuckCondition(callId, d){
+  if(callId!==active||!activeDuoPartnerId||endedCallIds.has(activeDuoPartnerId))return;
+  const stat=String(d.callStatus||d.status||'').toLowerCase();
+  const act=String(d.activity||'').toLowerCase();
+  const isWaitingVm=stat.includes('voicemail')||act.includes('waiting for prompt')||act.includes('voicemail detected');
+  if(isWaitingVm){
+    if(!voicemailWaitStart)voicemailWaitStart=Date.now();
+    else if(Date.now()-voicemailWaitStart>12000){
+      voicemailWaitStart=null;
+      switchToDuoPartner('Current line waiting on voicemail prompt — auto-switched to partner line');
+    }
+  }else{
+    voicemailWaitStart=null;
+  }
+}
+async function callCaseId(caseId,{directVoicemail=false,count=1,duo=false}={}){
+  if(!caseId||calling||active)return;
+  const item=savedCases.find(c=>c.id===caseId),problem=contextProblem(item?.reason);
+  if(problem){editCase(caseId);message(problem,true);return;}
+  calling=true;
+  if(item)updateActiveCaseBar(item);
+  await action(async()=>{
+    try{
+      disconnect();
+      if(audioEnabled)await audioReady({gesture:true});
+      const sp=$('#session-pill');if(sp){sp.textContent='Preparing';sp.className='pill slate';}
+      const cs=$('#call-status');if(cs)cs.textContent='Checking context and preparing a voice…';
+      const c=await api('/api/calls',{method:'POST',body:JSON.stringify({caseId,approved:true,processingConsent:true,directVoicemail,count,duo})});
+      active=c.id;endedCallIds.delete(c.id);
+      activeDuoPartnerId=c.duoCallId||c.duoPartnerId||null;
+      if(activeDuoPartnerId)endedCallIds.delete(activeDuoPartnerId);
+      $('#transcript')?.replaceChildren();showCallState({...c,directVoicemail,duo});connect();
+      if(c.queue)updateQueueUI(c.queue);
+      updateDuoUI();
+      message('Call placed. Open Live transcript in the call panel.');await refresh();
+    }catch(e){stopRingback();const sp=$('#session-pill');if(sp){sp.textContent='No active call';sp.className='pill slate';}throw e;}finally{calling=false;}
+  });
+}
+
+let refreshQueue=Promise.resolve();
+function refresh(options={}){
+  const pending=refreshQueue.catch(()=>{}).then(()=>refreshState(options));
+  refreshQueue=pending;return pending;
+}
+async function refreshState({selectCaseId}={}){
+  try{
+    const s=await api('/api/state');
+    void requestWakeLock();
+    twilioConfigured=!!s.twilioConfigured;
+    systemStopped=!!s.stopped;
+    const activeCalls=(s.calls||[]).filter(call=>!call.ended&&!endedCallIds.has(call.id));
+    const currentCall=activeCalls.find(call=>call.id===active)||activeCalls[0];
+    const queuedCaseId=s.queue?.active?s.queue.caseId:null;
+    const rememberedCall=!restoredLastCall?s.lastCall:null;
+    const nextCases=s.cases||[];
+    const rememberedCaseId=rememberedCall?.caseId||nextCases.find(item=>normalizePhone(item.phone)===normalizePhone(rememberedCall?.phone))?.id;
+    const selectedId=currentCall?.caseId||queuedCaseId||selectCaseId||rememberedCaseId||savedCases[currentWagonIndex]?.id;
+    restoredLastCall=true;
+    savedCases=nextCases;
+    for(const item of savedCases){
+      if(settingsSyncTimers.has(item.id))continue;
+      if(item.directVoicemail!==undefined)caseDirectVm.set(item.id,Boolean(item.directVoicemail));
+      if(item.repeatCount!==undefined)caseRepeatCounts.set(item.id,Number(item.repeatCount)||1);
+    }
+    savePersistentSettings();
+    savedTrash=s.trash||[];
+    const selectedIndex=savedCases.findIndex(c=>c.id===selectedId);
+    if(selectedIndex>=0)currentWagonIndex=selectedIndex;
+    $('#ai-status').textContent=s.ai.loaded?'Local AI ready':s.ai.loading?'Loading local AI…':'AI ready for the next call';
+    $('#ai-status').className=s.ai.loaded?'ready':'not-ready';
+    $('#case-count').textContent=savedCases.length;
+    $('#trash-count').textContent=savedTrash.length;
+    if($('#empty-trash'))$('#empty-trash').hidden=!savedTrash.length;
+    const st=s.stats||{totalCalls:0,totalDurationSeconds:0,totalVoicemails:0};
+    if($('#stat-total-calls'))$('#stat-total-calls').textContent=st.totalCalls||0;
+    if($('#stat-total-voicemails'))$('#stat-total-voicemails').textContent=st.totalVoicemails||0;
+    if($('#stat-active-targets'))$('#stat-active-targets').textContent=savedCases.length;
+    if($('#stat-total-time')){
+      const sec=st.totalDurationSeconds||0,hrs=Math.floor(sec/3600),mins=Math.floor((sec%3600)/60),remSec=sec%60;
+      $('#stat-total-time').textContent=hrs>0?`${hrs}h ${mins}m`:`${mins}m ${remSec}s`;
+    }
+    renderWagon();
+    renderTrashTrack();
+    updateQueueUI(s.queue);
+    updateHTML('#events',s.events.slice(0,6).map(e=>`<div class="event"><i></i><div><strong>${esc(e.action.replaceAll('_',' '))}</strong><small>${esc(e.detail)} · ${new Date(e.at).toLocaleTimeString()}</small></div></div>`).join(''));
+    const c=activeCalls.find(call=>call.id===active)||activeCalls[0];
+    if(c){
+      if(active!==c.id){
+        if(!active||endedCallIds.has(active)){disconnect();active=c.id;connect();}
+      }
+      const partner=activeCalls.find(call=>call.id!==c.id);
+      activeDuoPartnerId=partner?partner.id:(c.duoPartnerId||c.duoCallId||null);
+      showCallState(c);
+      updateDuoUI();
+    }else{
+      if(active)disconnect();
+      active=null;activeDuoPartnerId=null;updateAudioHealth();updateDuoUI();
+      const sp=$('#session-pill');
+      if(s.queue&&s.queue.active&&s.queue.remaining>0){
+        if(sp){sp.textContent='Queue Active';sp.className='pill live';}
+        const cs=$('#call-status');if(cs)cs.textContent=`Queued: Next call starting shortly (${s.queue.remaining} remaining)…`;
+        if(s.queue.caseId){
+          const qIdx=savedCases.findIndex(x=>x.id===s.queue.caseId);
+          if(qIdx>=0&&currentWagonIndex!==qIdx){currentWagonIndex=qIdx;renderWagon();}
+        }
+      }else if(s.lastCall){
+        if(lastCallSnapshot!==s.lastCall.id){
+          $('#transcript')?.replaceChildren();
+          for(const t of s.lastCall.transcript||[])appendTranscript(t,{instant:true,targetPhone:s.lastCall.phone});
+          showCallState({...s.lastCall,ended:true,reason:`Most recent call (saved, not live) · ${ScamPhoneFormat.display(s.lastCall.phone)} · ${s.lastCall.reason||s.lastCall.status||'Call ended'}`});
+          lastCallSnapshot=s.lastCall.id;
+        }
+        if(sp){sp.textContent='Last call · not live';sp.className='pill slate';}
+      }else if(sp&&!['Carrier Intercept','Call ended'].includes(sp.textContent)){
+        sp.textContent='No active call';
+        const cs=$('#call-status');if(cs)cs.textContent='Choose a saved case to call.';
+      }
+    }
+  }catch(e){
+    if(e.message==='Unauthorized'){
+      void fetch('/').then(()=>refresh()).catch(()=>{});
+    }else message(e.message);
+  }
+}
+
+let ringbackEpoch=0;
+const ringbackNodes=new Set();
+function startRingback(){
+  if(!audioEnabled||ringbackTimer)return;
+  const epoch=++ringbackEpoch;
+  // Reserve the timer before awaiting audio setup to avoid duplicate ringback loops.
+  ringbackTimer=setInterval(()=>{},6000);
+  void audioReady().then(()=>{
+    if(epoch!==ringbackEpoch||!audioContext){return;}
+    clearInterval(ringbackTimer);
+    function tone(){
+      if(audioContext.state!=='running')return;
+      const now=audioContext.currentTime,g=audioContext.createGain();
+      g.gain.setValueAtTime(.05,now);g.gain.setValueAtTime(0,now+2);g.connect(audioContext.destination);
+      for(const frequency of [440,480]){
+        const oscillator=audioContext.createOscillator();oscillator.frequency.value=frequency;oscillator.connect(g);
+        ringbackNodes.add(oscillator);oscillator.onended=()=>{ringbackNodes.delete(oscillator);oscillator.disconnect();};
+        oscillator.start(now);oscillator.stop(now+2);
+      }
+    }
+    tone();ringbackTimer=setInterval(tone,6000);
+  });
+}
+function stopRingback(){
+  ringbackEpoch++;if(ringbackTimer){clearInterval(ringbackTimer);ringbackTimer=null;}
+  for(const oscillator of ringbackNodes){try{oscillator.stop();}catch{}}
+  ringbackNodes.clear();
+}
+
+function speakInactiveNotice(onDone){
+  if('speechSynthesis' in window){
+    window.speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance("We're sorry, this number has been disconnected or is no longer in service. Goodbye.");
+    const voices=window.speechSynthesis.getVoices();
+    const v=voices.find(v=>v.name.includes('Samantha')||v.name.includes('Victoria')||v.name.includes('Karen')||v.lang.startsWith('en'));
+    if(v)u.voice=v;
+    u.rate=0.92;
+    let finished=false;
+    const finish=()=>{if(!finished){finished=true;onDone?.();}};
+    u.onend=finish;
+    u.onerror=finish;
+    setTimeout(finish,4500);
+    window.speechSynthesis.speak(u);
+  }else{
+    onDone?.();
+  }
+}
+
+let currentStreamingTurn=null;
+// Caption pacing is tied to the AI audio the operator actually hears. The
+// monitor schedules every AI buffer on the WebAudio clock (playTimes), so a
+// caption's words now advance with the audible playback position of its own
+// audio instead of a free-running timer started when the text was generated
+// (which raced seconds ahead whenever audio was queued behind a cue or the
+// greeting). If no audio is flowing (sound off), a wall-clock fallback paces
+// the line so captions still complete.
+let aiCaptionQueue=[],aiFlushedBytes=0,aiCaptionTimer=null;
+function aiAudibleBytes(){
+  if(!audioContext||!playTimes['ai'])return aiFlushedBytes;
+  const ahead=Math.max(0,playTimes['ai']-audioContext.currentTime);
+  return Math.max(0,aiFlushedBytes-Math.round(ahead*8000));
+}
+function attributeAiAudio(byteCount){
+  let offset=0;
+  for(const cap of aiCaptionQueue){
+    if(offset>=byteCount)break;
+    if(cap.startByte===null)cap.startByte=aiFlushedBytes+offset;
+    const take=Math.min(byteCount-offset,Math.max(0,cap.bytesTotal-cap.bytesSeen));
+    cap.bytesSeen+=take;offset+=take;
+  }
+  aiFlushedBytes+=byteCount;
+}
+function finishCaption(cap){
+  const bodyEl=cap.el.querySelector('.transcript-body');
+  if(bodyEl)bodyEl.textContent=cap.fullText;
+  cap.el.querySelector('.typing-cursor')?.remove();
+  if(currentStreamingTurn?.el===cap.el)currentStreamingTurn=null;
+}
+function tickAiCaptions(){
+  const cap=aiCaptionQueue[0];
+  if(!cap){clearInterval(aiCaptionTimer);aiCaptionTimer=null;return;}
+  let progress=0;
+  if(cap.startByte!==null&&cap.bytesTotal>0)progress=(aiAudibleBytes()-cap.startByte)/cap.bytesTotal;
+  else if(Date.now()-cap.enqueuedAt>600)progress=(Date.now()-cap.enqueuedAt)/cap.durationMs;
+  progress=Math.max(0,Math.min(1,progress));
+  const words=cap.fullText.split(/\s+/);
+  const shown=Math.min(words.length,Math.ceil(progress*words.length));
+  const bodyEl=cap.el.querySelector('.transcript-body');
+  if(bodyEl)bodyEl.textContent=words.slice(0,shown).join(' ');
+  if(cap.nearBottom){const t=$('#transcript');if(t)t.scrollTop=t.scrollHeight;}
+  if(progress>=1){aiCaptionQueue.shift();finishCaption(cap);}
+}
+function finalizeStreamingTurn(){
+  if(currentStreamingTurn){
+    const cap=aiCaptionQueue.find(c=>c.el===currentStreamingTurn.el);
+    if(cap){aiCaptionQueue=aiCaptionQueue.filter(c=>c!==cap);finishCaption(cap);}
+    else{
+      const bodyEl=currentStreamingTurn.el?.querySelector('.transcript-body');
+      if(bodyEl&&currentStreamingTurn.fullText)bodyEl.textContent=currentStreamingTurn.fullText;
+      currentStreamingTurn.el?.querySelector('.typing-cursor')?.remove();
+      currentStreamingTurn=null;
+    }
+  }
+}
+
+function streamWordsIntoElement(p, cleanText, durationMs, nearBottom, transcript){
+  const dur = durationMs || Math.max(1200, cleanText.split(/\s+/).length * 280);
+  const cap={el:p,fullText:cleanText,durationMs:dur,bytesTotal:Math.round(dur*8),bytesSeen:0,startByte:null,enqueuedAt:Date.now(),nearBottom};
+  aiCaptionQueue.push(cap);
+  currentStreamingTurn={el:p,timer:null,fullText:cleanText};
+  if(!aiCaptionTimer)aiCaptionTimer=setInterval(tickAiCaptions,60);
+  if(nearBottom)transcript.scrollTop=transcript.scrollHeight;
+}
+
+function appendTranscript(d,{instant=false,targetPhone}={}){
+  const transcript=$('#transcript');if(!transcript)return;
+  const nearBottom=transcript.scrollHeight-transcript.clientHeight-transcript.scrollTop<80;
+  finalizeStreamingTurn();
+  $('#scammer-live-pulse')?.remove();
+  const p=document.createElement('p');
+  const isVm=d.kind==='voicemail'||(d.role==='caller'&&d.kind!=='screening'&&isVoicemailText(d.text));
+  const isUnclear=d.kind==='unclear';
+  const isAi=d.role==='ai';
+  const transcriptText=d.role==='caller'?ScamPhoneFormat.matchTranscriptNumbers(d.text,targetPhone):d.text;
+  const cleanText=censorProfanity(transcriptText);
+  if(isUnclear){
+    p.className='kind-unclear';
+    p.innerHTML=`<span class="transcript-tag unclear-tag">⚠️ Unclear audio</span> <span class="transcript-body">${esc(cleanText)}</span>`;
+    transcript.append(p);
+  }else if(isVm){
+    p.className='kind-voicemail';
+    p.innerHTML=`<span class="transcript-tag vm-tag">${d.kind==='screening'?'☎️ Screening':'📼 Voicemail'}</span> <span class="transcript-body">${esc(cleanText)}</span>`;
+    transcript.append(p);
+  }else if(isAi){
+    p.className='kind-ai';
+    if(!instant&&cleanText.length>3){
+      p.innerHTML=`<strong class="transcript-speaker">${esc(personaName)}:</strong> <span class="transcript-body"></span><span class="typing-cursor">▌</span>`;
+      transcript.append(p);
+      streamWordsIntoElement(p,cleanText,d.durationMs,nearBottom,transcript);
+    }else{
+      p.innerHTML=`<strong class="transcript-speaker">${esc(personaName)}:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
+      transcript.append(p);
+    }
+  }else{
+    p.className='kind-speech';
+    p.innerHTML=`<span class="transcript-tag speech-tag">🟢 Spoken</span> <strong class="transcript-speaker">Scammer:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
+    transcript.append(p);
+  }
+  while(transcript.children.length>100)transcript.firstChild.remove();
+  if(nearBottom)transcript.scrollTop=transcript.scrollHeight;
+}
+
+function connect(){
+  if(!active)return;
+  clearTimeout(reconnectTimer);
+  const callId=active;
+  const socket=new WebSocket(`${location.protocol==='https:'?'wss:':'ws:'}//${location.host}/monitor?id=${encodeURIComponent(callId)}`);
+  ws=socket;
+  socket.onclose=()=>{
+    if(ws!==socket||active!==callId)return;
+    message('Live monitor disconnected; reconnecting…');
+    reconnectTimer=setTimeout(()=>{if(ws===socket&&active===callId)connect();},2000);
+  };
+  socket.onmessage=e=>{
+    if(ws!==socket||active!==callId)return;
+    lastMonitorMessageAt=Date.now();
+    const d=JSON.parse(e.data);
+    if(d.type!=='audio'&&d.type!=='clear'){
+      const previous=callViews.get(callId);if(previous&&Number(d.revision||0)<Number(previous.revision||0))return;
+    }
+    if(d.type==='snapshot'){
+      if(d.profile)personaName=d.profile.name;
+      const targetPhone=savedCases.find(item=>item.id===d.caseId)?.phone||d.phone;
+      $('#transcript').replaceChildren();for(const t of d.transcript||[])appendTranscript(t,{instant:true,targetPhone});showCallState({...d,id:callId});
+      if(d.queue)updateQueueUI(d.queue);
+    }
+    if(d.type==='audio'){
+      stopRingback();lastAudioAt=Date.now();
+      const current=callViews.get(callId)||{};
+      if(current.status!=='in-progress'&&current.callStatus!=='in-progress')showCallState({...current,id:callId,status:'in-progress',callStatus:'in-progress'});
+      play(d.payload,d.track);updateAudioHealth();
+    }
+    if(d.type==='clear'){finalizeStreamingTurn();clearAudio('ai');}
+    if(d.type==='transcript_end')finalizeStreamingTurn();
+    if(d.type==='caller_activity'){
+      // suppressed to prevent glitchy flashing
+    }
+    if(d.type==='state_updated'){
+      if(d.message)message(d.message);
+      void refresh();
+    }
+    if(d.type==='queue'){
+      updateQueueUI(d.queue);
+      if(d.message)message(d.message);
+    }
+    if(d.type==='transcript'){
+      const current=callViews.get(callId)||{};
+      const targetPhone=savedCases.find(item=>item.id===(d.caseId||current.caseId))?.phone||d.phone||current.phone;
+      appendTranscript(d,{targetPhone});
+    }
+    if(['status','mode','transcript'].includes(d.type)){
+      const current=callViews.get(callId)||{};
+      showCallState({...current,...d,id:callId,status:d.callStatus||current.status,callStatus:d.callStatus||current.callStatus,activity:d.activity??(d.type==='status'?d.status:current.activity)});
+      checkDuoStuckCondition(callId,d);
+    }
+    if(d.type==='ended'){
+      endedCallIds.add(callId);
+      stopRingback();
+      if(audioEnabled)void hangupTone();
+      const text=d.reason||(d.status==='completed'?'Call completed.':'Call ended: '+(d.status||'completed'));
+      const isDrop=d.status==='failed'||(d.duration<=2&&d.status==='completed');
+      const isMailboxFull=/\bmailbox\s+is\s+full\b/i.test(d.reason||'')||/\bremote mailbox is full\b/i.test(d.reason||'');
+      if(isMailboxFull){
+        if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
+        repeatQueue.remaining=0;
+        message('🎯 TARGET MAILBOX FILLED! Voicemail is completely full — auto-calling stopped.');
+      }else{
+        message(text,isDrop||d.status==='busy');
+      }
+      if(d.queue)updateQueueUI(d.queue);
+      if(callId===active&&activeDuoPartnerId&&!endedCallIds.has(activeDuoPartnerId)){
+        const nextId=activeDuoPartnerId;
+        activeDuoPartnerId=null;
+        message(`Duo line finished (${text}). Switching monitor to partner line…`);
+        disconnect();
+        active=nextId;
+        $('#transcript')?.replaceChildren();
+        connect();
+        updateDuoUI();
+        void refresh();
+        return;
+      }
+      if(callId===activeDuoPartnerId){
+        activeDuoPartnerId=null;
+        updateDuoUI();
+      }
+      showCallState({...d,id:callId,ended:true});
+      if(callId===active)active=null;
+      const sp=$('#session-pill');
+      const cs=$('#call-status');
+      if(isDrop){
+        if(sp){sp.textContent='Carrier Intercept';sp.className='pill amber';}
+        if(cs)cs.textContent='⚠️ Announcement: Number disconnected or out of service';
+        speakInactiveNotice(()=>{
+          if(sp){sp.textContent='Call ended';sp.className='pill slate';}
+          if(cs)cs.textContent='Call completed. Choose a saved case to call.';
+          refresh();
+        });
+      }else{
+        if(cs)cs.textContent=text;
+        if(sp){sp.textContent='Call ended';sp.className='pill slate';}
+        refresh();
+      }
+    }
+  };
+}
+
+function disconnect(){clearTimeout(reconnectTimer);clearAudio();stopRingback();lastAudioAt=0;lastScheduledAt=0;if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null;}}
+function decode(u){u=(~u)&255;const n=(((u&15)<<3)+132)<<((u>>4)&7);return ((u&128)?132-n:n-132)/32768;}
+let keepAliveNode=null;
+function ensureKeepAlive(){
+  if(!audioEnabled||!audioContext||audioContext.state!=='running'||keepAliveNode)return;
+  try{
+    const buf=audioContext.createBuffer(1,audioContext.sampleRate*2,audioContext.sampleRate);
+    keepAliveNode=audioContext.createBufferSource();
+    keepAliveNode.buffer=buf;keepAliveNode.loop=true;
+    const g=audioContext.createGain();g.gain.value=0;
+    keepAliveNode.connect(g);g.connect(audioContext.destination);
+    keepAliveNode.start(0);
+  }catch{}
+}
+function stopKeepAlive(){
+  if(keepAliveNode){try{keepAliveNode.stop();keepAliveNode.disconnect();}catch{}keepAliveNode=null;}
+}
+
+function updateAudioHealth(){
+  const el=$('#audio-health');if(!el)return;
+  $('#enable-audio').textContent=audioEnabled?'Sound on':'Sound off';$('#enable-audio').setAttribute('aria-checked',String(audioEnabled));$('#test-sound').disabled=!audioEnabled;
+  if(!audioEnabled){el.textContent='Sound off · transcription still works.';return;}
+  if(!audioContext){el.textContent='Sound on · tap Test sound to allow playback.';return;}
+  if(audioContext.state!=='running'){el.innerHTML='Sound paused by the browser · <span style="text-decoration:underline;cursor:pointer">tap Test sound</span>.';return;}
+  el.textContent=active?(lastAudioAt&&lastScheduledAt?'Receiving call audio · sound enabled.':'Sound enabled · waiting for call audio.'):'Sound enabled · ready for a call.';
+}
+
+async function audioReady({gesture=false}={}){
+  if(!audioEnabled){updateAudioHealth();return false;}
+  try{
+    if(!audioContext||audioContext.state==='closed'){
+      const Constructor=window.AudioContext||window.webkitAudioContext;
+      audioContext=new Constructor({latencyHint:'interactive'});
+      monitorGain=audioContext.createGain();monitorGain.gain.value=1;
+      monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
+      audioContext.onstatechange=()=>{updateAudioHealth();if(audioContext?.state==='running')ensureKeepAlive();};
+    }
+    if(gesture){
+      try{
+        const p=$('#ios-silent-player');
+        if(p&&p.paused)p.play().catch(()=>{});
+      }catch{}
+      try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch{}
+      // Starting a source in the actual click/tap handler unlocks older iOS audio.
+      const unlock=audioContext.createBufferSource();unlock.buffer=audioContext.createBuffer(1,1,22050);unlock.connect(monitorGain);unlock.start(0);
+      unlock.onended=()=>unlock.disconnect();
+    }
+    if(audioContext.state!=='running'){
+      if(!audioResumePromise)audioResumePromise=Promise.race([audioContext.resume(),new Promise(resolve=>setTimeout(resolve,1200))]).finally(()=>{audioResumePromise=null;});
+      await audioResumePromise;
+    }
+    if(audioContext.state==='running'){
+      ensureKeepAlive();
+      for(const track of Object.keys(audioQueue))if(audioQueue[track]?.length)flushAudio(track);
+    }
+    updateAudioHealth();return audioContext.state==='running';
+  }catch(e){$('#audio-health').textContent='Could not start sound. Tap Test sound to retry.';return false;}
+}
+let audioRebuilding=false;
+// Hard recovery for a wedged audio graph. iOS can strand an AudioContext in
+// 'interrupted'/'suspended' after the tab is backgrounded, and resume() alone
+// does not always restart it: the page's silent player keeps the audio
+// session alive (other apps' music ducks, the tab shows a speaker icon) yet
+// no call audio is heard. A brand-new AudioContext created inside a user
+// gesture always starts, so rebuilding the whole graph is the guaranteed
+// recovery path; recoverMonitorAudio() falls back to it whenever a plain
+// resume does not reach 'running'.
+async function rebuildAudioGraph(){
+  if(audioRebuilding||!audioEnabled)return false;
+  audioRebuilding=true;
+  try{
+    stopKeepAlive();clearAudio();
+    const old=audioContext;
+    audioContext=null;monitorGain=null;monitorAnalyser=null;audioResumePromise=null;
+    playTimes={};audioQueue={};
+    for(const k of Object.keys(queueTimers))clearTimeout(queueTimers[k]);
+    queueTimers={};
+    if(old&&old.state!=='closed'){try{await old.close();}catch{}}
+    return await audioReady({gesture:true});
+  }finally{audioRebuilding=false;}
+}
+async function recoverMonitorAudio(){
+  const ready=await audioReady({gesture:true});
+  if(ready)return true;
+  return rebuildAudioGraph();
+}
+// A backgrounded tab can leave the monitor WebSocket half-open: it looks
+// connected but no audio or transcript ever arrives again. On return, if a
+// call is live and the socket is closed or has been silent too long, bounce
+// it so the server re-snapshots and audio flows again.
+function recoverMonitorSocket(){
+  if(!active)return;
+  const view=callViews.get(active)||{};
+  const live=['in-progress','ringing','Connected'].includes(view.callStatus||view.status);
+  if(!live)return;
+  if(!ws||ws.readyState!==WebSocket.OPEN||Date.now()-lastMonitorMessageAt>10000){disconnect();connect();}
+}
+function testLiveSound(){
+  if(!audioContext||audioContext.state!=='running')return;
+  const now=audioContext.currentTime;
+  // Novelty test tone, voiced for small speakers: the previous recipe put
+  // most of its energy under 150 Hz, which laptop speakers cannot reproduce.
+  // Two sputtering bursts with harmonics in the 200-900 Hz band instead.
+  const master=audioContext.createGain();master.gain.value=0.9;
+  const shaper=audioContext.createWaveShaper();
+  const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}
+  shaper.curve=curve;
+  const filter=audioContext.createBiquadFilter();filter.type='lowpass';filter.Q.value=2;
+  filter.frequency.setValueAtTime(950,now);filter.frequency.exponentialRampToValueAtTime(320,now+0.85);
+  shaper.connect(filter);filter.connect(master);master.connect(monitorGain||audioContext.destination);
+  const burst=(start,dur,f0,f1)=>{
+    const osc=audioContext.createOscillator();osc.type='sawtooth';
+    osc.frequency.setValueAtTime(f0,start);osc.frequency.exponentialRampToValueAtTime(f1,start+dur);
+    const sub=audioContext.createOscillator();sub.type='square';
+    sub.frequency.setValueAtTime(f0/2,start);sub.frequency.exponentialRampToValueAtTime(f1/2,start+dur);
+    const subGain=audioContext.createGain();subGain.gain.value=0.45;
+    const g=audioContext.createGain();
+    const lfo=audioContext.createOscillator();lfo.type='square';
+    lfo.frequency.setValueAtTime(26,start);lfo.frequency.linearRampToValueAtTime(18,start+dur);
+    const lfoDepth=audioContext.createGain();lfoDepth.gain.value=0.40;
+    lfo.connect(lfoDepth);lfoDepth.connect(g.gain);
+    g.gain.setValueAtTime(0.55,start);
+    g.gain.linearRampToValueAtTime(0.5,start+dur*0.7);g.gain.linearRampToValueAtTime(0,start+dur);
+    osc.connect(g);sub.connect(subGain);subGain.connect(g);g.connect(shaper);
+    osc.start(start);sub.start(start);lfo.start(start);
+    osc.stop(start+dur+0.03);sub.stop(start+dur+0.03);lfo.stop(start+dur+0.03);
+  };
+  burst(now,0.14,150,95);
+  burst(now+0.19,0.55,135,58);
+  setTimeout(()=>{try{master.disconnect();shaper.disconnect();filter.disconnect();}catch{}},1100);
+}
+$('#enable-audio').onclick=()=>{
+  audioEnabled=!audioEnabled;
+  try{localStorage.setItem('scam-monitor-sound',audioEnabled?'on':'off');}catch{}
+  if(audioEnabled){
+    if(monitorGain)monitorGain.gain.value=1;
+    void recoverMonitorAudio().then(()=>{if(active&&(callViews.get(active)?.callStatus||callViews.get(active)?.status)==='ringing')startRingback();});
+  }else{
+    if(monitorGain)monitorGain.gain.value=0;
+    stopKeepAlive();
+    try{const p=$('#ios-silent-player');if(p&&!p.paused)p.pause();}catch{}
+    clearAudio();stopRingback();lastAudioAt=0;lastScheduledAt=0;
+    if(audioContext&&audioContext.state==='running')void audioContext.suspend().catch(()=>{});
+    try{if(navigator.audioSession)navigator.audioSession.type='auto';}catch{}
+  }
+  updateAudioHealth();
+};
+$('#test-sound').onclick=()=>{void recoverMonitorAudio().then(ready=>{if(ready)testLiveSound();});};
+
+
+let audioQueue={},queueTimers={};
+function clearAudio(track){
+  if(!track||track==='ai'){for(const cap of [...aiCaptionQueue])finishCaption(cap);aiCaptionQueue=[];}
+  for(const n of nodes)if(!track||n.track===track){try{n.stop();}catch{}nodes.delete(n);}
+  if(track){
+    delete playTimes[track];delete audioQueue[track];
+    if(queueTimers[track]){clearTimeout(queueTimers[track]);delete queueTimers[track];}
+  }else{
+    playTimes={};audioQueue={};
+    for(const k of Object.keys(queueTimers))clearTimeout(queueTimers[k]);
+    queueTimers={};
+  }
+}
+
+function play(payload,track){
+  if(!audioEnabled||!payload)return;
+  if(!audioQueue[track])audioQueue[track]=[];
+  const raw=atob(payload);
+  for(let i=0;i<raw.length;i++)audioQueue[track].push(raw.charCodeAt(i));
+  if(audioQueue[track].length>=640||track==='ai'){
+    flushAudio(track);
+  }else if(!queueTimers[track]){
+    queueTimers[track]=setTimeout(()=>flushAudio(track),30);
+  }
+}
+
+function flushAudio(track){
+  if(!audioEnabled){delete audioQueue[track];return;}
+  if(queueTimers[track]){clearTimeout(queueTimers[track]);delete queueTimers[track];}
+  const bytes=audioQueue[track];
+  if(!bytes||!bytes.length)return;
+  if(!audioContext||audioContext.state!=='running'){
+    // Keep a bounded queue until a user gesture resumes mobile monitor audio.
+    if(bytes.length>40000)audioQueue[track]=bytes.slice(-40000);
+    void audioReady();return;
+  }
+  audioQueue[track]=[];
+  if(track==='ai')attributeAiAudio(bytes.length);
+  const b=audioContext.createBuffer(1,bytes.length,8000),pcm=b.getChannelData(0);
+  for(let i=0;i<bytes.length;i++)pcm[i]=decode(bytes[i]);
+  const n=audioContext.createBufferSource();
+  n.buffer=b;
+  n.track=track;
+  n.connect(monitorGain||audioContext.destination);
+  lastScheduledAt=Date.now();updateAudioHealth();
+  const now=audioContext.currentTime;
+  let t=playTimes[track]||0;
+  if(t<now){
+    t=now+0.045;
+  }else if(t>now+0.6){
+    t=now+0.045;
+  }
+  playTimes[track]=t+b.duration;
+  nodes.add(n);
+  n.onended=()=>nodes.delete(n);
+  n.start(t);
+}
+
+async function control(action){return api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action})});}
+window.addEventListener('keydown',e=>{
+  if(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName))return;
+  const key=e.key;
+  if(active){
+    if(/^[0-9*#]$/.test(key)){
+      e.preventDefault();
+      void action(async()=>{await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digit:key})});message('Sent tone: '+key+' — AI paused, you have control');});
+    }
+  }else{
+    if(key==='1'){
+      e.preventDefault();
+      if(savedCases.length&&savedCases[currentWagonIndex]){
+        triggerCallForCase(savedCases[currentWagonIndex].id);
+      }
+    }else if(key==='ArrowLeft'){
+      e.preventDefault();
+      setWagonIndex(currentWagonIndex-1);
+    }else if(key==='ArrowRight'){
+      e.preventDefault();
+      setWagonIndex(currentWagonIndex+1);
+    }
+  }
+});
+
+
+$('#wagon-track')?.addEventListener('click',e=>{
+  if(e.target.closest('.step-count-input'))return;
+  const dec=e.target.closest('.step-dec');
+  if(dec){const id=dec.dataset.id;const step=isDirectVm(id)?2:1;setRepeatCount(id,getRepeatCount(id)-step);return;}
+  const inc=e.target.closest('.step-inc');
+  if(inc){const id=inc.dataset.id;const step=isDirectVm(id)?2:1;setRepeatCount(id,getRepeatCount(id)+step);return;}
+  const vm=e.target.closest('.vm-mode-btn');
+  if(vm){toggleDirectVm(vm.dataset.id);return;}
+  const edit=e.target.closest('.case-edit');if(edit){editCase(edit.dataset.id);return;}
+  const delBtn=e.target.closest('.case-del');
+  if(delBtn){
+    action(async()=>{
+      await archiveCase(delBtn.dataset.id);
+    });
+    return;
+  }
+  const callBtn=e.target.closest('.wagon-call-btn');
+  if(callBtn){
+    triggerCallForCase(callBtn.dataset.id);
+    return;
+  }
+  const card=e.target.closest('.wagon-card');
+  if(card&&card.dataset.index!==undefined){
+    setWagonIndex(Number(card.dataset.index));
+  }
+});
+$('#wagon-track')?.addEventListener('focusin',e=>{
+  const input=e.target.closest('.step-count-input');
+  if(!input)return;
+  if(window.innerWidth<=800){input.blur();return;}
+  input.select();
+});
+$('#wagon-track')?.addEventListener('input',e=>{
+  const input=e.target.closest('.step-count-input');
+  if(!input||window.innerWidth<=800)return;
+  let digits=input.value.replace(/\D/g,'').slice(0,2);
+  if(digits&&Number(digits)>40)digits='40';
+  if(input.value!==digits)input.value=digits;
+});
+const commitStepperInput=input=>{
+  if(!input||window.innerWidth<=800)return;
+  const id=input.dataset.id;
+  const digits=input.value.replace(/\D/g,'');
+  const target=digits?Number(digits):getRepeatCount(id);
+  setRepeatCount(id,target);
+  input.value=String(getRepeatCount(id));
+};
+$('#wagon-track')?.addEventListener('change',e=>{
+  const input=e.target.closest('.step-count-input');
+  if(input)commitStepperInput(input);
+});
+$('#wagon-track')?.addEventListener('focusout',e=>{
+  const input=e.target.closest('.step-count-input');
+  if(input)commitStepperInput(input);
+});
+$('#wagon-track')?.addEventListener('keydown',e=>{
+  const input=e.target.closest('.step-count-input');
+  if(!input||window.innerWidth<=800)return;
+  if(e.key==='Enter'){e.preventDefault();commitStepperInput(input);input.blur();}
+  else if(e.key==='Escape'){e.preventDefault();input.value=String(getRepeatCount(input.dataset.id));input.blur();}
+});
+
+function updateWagonSelection(){
+  $('#wagon-track')?.querySelectorAll('.wagon-card').forEach(card=>card.classList.toggle('active',Number(card.dataset.index)===currentWagonIndex));
+  if(!active&&savedCases[currentWagonIndex]){
+    updateActiveCaseBar(savedCases[currentWagonIndex]);
+  }
+}
+
+function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToIndex,updateSelection}){
+  const track=$(trackSelector);
+  if(!track)return;
+  let touchActive=false,touchStartX=0,touchStartY=0,touchStartTime=0,startScrollLeft=0,startSlotIndex=-1,gestureLockSlot=null,scrollTimer=null;
+  let wheelAccum=0,wheelDir=0,wheelIdleTimer=null,wheelCooldownUntil=0,animatingUntil=0;
+  const getSlots=()=>[...track.querySelectorAll('.wagon-card')];
+  const findNearestSlot=(slots,centerX)=>{
+    let bestIdx=-1,bestDist=Infinity;
+    slots.forEach((card,idx)=>{
+      const rect=card.getBoundingClientRect(),delta=Math.abs(rect.left+rect.width/2-centerX);
+      if(delta<bestDist){bestDist=delta;bestIdx=idx;}
+    });
+    return {slotIndex:bestIdx,card:slots[bestIdx]||null,distance:bestDist};
+  };
+  const settle=()=>{
+    if(touchActive||!track.clientWidth)return;
+    // A locked gesture settles only once its own smooth scroll has landed.
+    // An early scroll-event settle would consume the lock mid-animation and
+    // snap to whatever card happens to be nearest the center.
+    if(gestureLockSlot!==null&&performance.now()<animatingUntil){clearTimeout(scrollTimer);scrollTimer=setTimeout(settle,animatingUntil-performance.now()+40);return;}
+    const slots=getSlots();
+    if(!slots.length)return;
+    let card,distance=0;
+    if(gestureLockSlot!==null&&slots[gestureLockSlot]){
+      card=slots[gestureLockSlot];
+      gestureLockSlot=null;
+      const center=track.getBoundingClientRect().left+track.clientWidth/2;
+      const rect=card.getBoundingClientRect();
+      distance=Math.abs(rect.left+rect.width/2-center);
+    }else{
+      const center=track.getBoundingClientRect().left+track.clientWidth/2;
+      const found=findNearestSlot(slots,center);
+      card=found.card;distance=found.distance;
+    }
+    if(!card)return;
+    setIndex(Number(card.dataset[indexAttr]));
+    updateSelection();
+    // Real end cards have a neighboring copy, so the gesture never hits a scroll edge.
+    // After the copy settles, recenter on its identical real card without animation.
+    if(card.dataset.clone){
+      scrollToIndex('instant');
+    }else if(distance>2){
+      track.scrollTo({left:getCardCenterOffset(track,card),behavior:'smooth'});
+    }
+  };
+  // One gesture, one step — and the step actually moves the view. (The old
+  // wheel path only mutated the index state: nothing scrolled, so the step
+  // was invisible, and a later settle or render silently discarded it or
+  // compounded several into a jump. That was the borked swipe.)
+  const stepCarousel=(dir,slots)=>{
+    const logical=[...new Set(slots.filter(s=>!s.dataset.clone).map(s=>Number(s.dataset[indexAttr])))].sort((a,b)=>a-b);
+    if(!logical.length)return;
+    let pos=logical.indexOf(getIndex());if(pos<0)pos=0;
+    const target=logical[(pos+dir+logical.length)%logical.length];
+    setIndex(target);updateSelection();
+    const card=slots.find(s=>Number(s.dataset[indexAttr])===target&&!s.dataset.clone);
+    if(!card)return;
+    gestureLockSlot=slots.indexOf(card);
+    animatingUntil=performance.now()+280;
+    clearTimeout(scrollTimer);
+    track.scrollTo({left:getCardCenterOffset(track,card),behavior:'smooth'});
+    scrollTimer=setTimeout(settle,320);
+  };
+  track.addEventListener('wheel',e=>{
+    const slots=getSlots();
+    if(slots.length<=1)return;
+    const ax=Math.abs(e.deltaX),ay=Math.abs(e.deltaY);
+    if(Math.max(ax,ay)<2)return;
+    // The carousel owns wheel gestures over it. Letting mixed-axis trackpad
+    // events scroll natively is what used to fling it several cards at once.
+    e.preventDefault();
+    const now=performance.now();
+    // Hard cooldown after a step: momentum events are dropped wholesale for
+    // a fixed window that trailing events cannot extend. (The old idle-reset
+    // design re-armed under load: events arriving slower than the reset
+    // interval turned one swipe into many steps, and a never-quiet gesture
+    // read as a permanent scroll lock.)
+    if(now<wheelCooldownUntil)return;
+    const d=ax>=ay?e.deltaX:e.deltaY,dir=Math.sign(d);
+    if(!dir)return;
+    if(wheelDir&&dir!==wheelDir)wheelAccum=0;
+    wheelDir=dir;wheelAccum+=d;
+    clearTimeout(wheelIdleTimer);
+    wheelIdleTimer=setTimeout(()=>{wheelAccum=0;wheelDir=0;},200);
+    if(Math.abs(wheelAccum)>=30){
+      wheelAccum=0;wheelDir=0;
+      wheelCooldownUntil=now+650;
+      stepCarousel(dir,slots);
+    }
+  },{passive:false});
+  track.addEventListener('touchstart',e=>{
+    if(e.touches.length!==1)return;
+    clearTimeout(scrollTimer);
+    touchActive=true;
+    gestureLockSlot=null;
+    touchStartX=e.touches[0].clientX;
+    touchStartY=e.touches[0].clientY;
+    touchStartTime=performance.now();
+    startScrollLeft=track.scrollLeft;
+    const slots=getSlots(),center=track.getBoundingClientRect().left+track.clientWidth/2;
+    startSlotIndex=findNearestSlot(slots,center).slotIndex;
+  },{passive:true});
+  track.addEventListener('touchmove',()=>{
+    if(!touchActive||startSlotIndex<0)return;
+    const slots=getSlots();
+    const stride=slots.length>1?Math.abs(slots[1].offsetLeft-slots[0].offsetLeft):(track.clientWidth||300);
+    const minLeft=startScrollLeft-stride,maxLeft=startScrollLeft+stride;
+    if(track.scrollLeft<minLeft)track.scrollLeft=minLeft;
+    else if(track.scrollLeft>maxLeft)track.scrollLeft=maxLeft;
+  },{passive:true});
+  const onTouchEnd=e=>{
+    if(!touchActive)return;
+    touchActive=false;
+    const slots=getSlots();
+    if(!slots.length)return;
+    const dx=track.scrollLeft-startScrollLeft;
+    const touch=e.changedTouches?.[0];
+    const fingerDx=touch?touchStartX-touch.clientX:0;
+    const fingerDy=touch?Math.abs(touch.clientY-touchStartY):0;
+    const gestureDx=Math.abs(dx)>6?dx:(Math.abs(fingerDx)>fingerDy?fingerDx:0);
+    const dt=Math.max(1,performance.now()-touchStartTime);
+    const stride=slots.length>1?Math.abs(slots[1].offsetLeft-slots[0].offsetLeft):(track.clientWidth||300);
+    if(startSlotIndex>=0&&Math.abs(gestureDx)>10){
+      const crossedEnough=Math.abs(gestureDx)>=Math.min(40,stride*0.14)||Math.abs(gestureDx)/dt>=0.25;
+      const targetSlotIdx=crossedEnough
+        ?Math.max(0,Math.min(slots.length-1,startSlotIndex+Math.sign(gestureDx)))
+        :startSlotIndex;
+      const targetCard=slots[targetSlotIdx];
+      if(targetCard){
+        gestureLockSlot=targetSlotIdx;
+        clearTimeout(scrollTimer);
+        const targetLeft=getCardCenterOffset(track,targetCard);
+        if(Math.abs(track.scrollLeft-targetLeft)<=1){
+          settle();
+        }else{
+          animatingUntil=performance.now()+210;
+          track.scrollTo({left:targetLeft,behavior:'smooth'});
+          scrollTimer=setTimeout(settle,220);
+        }
+        return;
+      }
+    }
+    if(startSlotIndex>=0)gestureLockSlot=startSlotIndex;
+    clearTimeout(scrollTimer);
+    scrollTimer=setTimeout(settle,80);
+  };
+  track.addEventListener('touchend',onTouchEnd,{passive:true});
+  track.addEventListener('touchcancel',onTouchEnd,{passive:true});
+  track.addEventListener('scroll',()=>{
+    if(touchActive||gestureLockSlot!==null)return;
+    clearTimeout(scrollTimer);
+    scrollTimer=setTimeout(settle,90);
+  },{passive:true});
+  track.addEventListener('scrollend',()=>{
+    if(touchActive)return;
+    clearTimeout(scrollTimer);
+    settle();
+  },{passive:true});
+}
+
+bindSnappyCarousel({
+  trackSelector:'#wagon-track',
+  indexAttr:'index',
+  getIndex:()=>currentWagonIndex,
+  setIndex:idx=>{currentWagonIndex=idx;},
+  scrollToIndex:scrollWagon,
+  updateSelection:updateWagonSelection
+});
+window.addEventListener('resize',()=>{scrollWagon('instant');scrollTrash('instant');syncStepperEditability();});
+
+async function archiveCase(id){
+  const item=savedCases.find(c=>c.id===id);if(!item)return;
+  await api('/api/cases/'+id,{method:'DELETE'});
+  await refresh();message('Moved case to inactive numbers',false,{undoCase:item});
+}
+$('#undo-remove').onclick=()=>action(async()=>{
+  const item=lastRemovedCase;if(!item)return;
+  try{
+    await api('/api/cases/'+item.id+'/restore',{method:'POST'});
+    await refresh({selectCaseId:item.id});message('Restored case to active numbers');
+  }catch(e){message(e.message,true,{undoCase:item});}
+});
+
+let caseOcrRevision=0,scanningCaseImage=false;
+function syncCaseInputMode(){
+  const mobile=window.innerWidth<=800;
+  document.querySelectorAll('.case-manual-fields input, .case-manual-fields textarea').forEach(el=>{
+    if(el.dataset.origRequired===undefined)el.dataset.origRequired=el.required?'1':'0';
+    el.required=!mobile&&el.dataset.origRequired==='1';
+    if(el.name==='reason')el.setCustomValidity(mobile?'':contextProblem(el.value)||'');
+  });
+}
+syncCaseInputMode();
+window.addEventListener('resize',syncCaseInputMode,{passive:true});
+
+function setOcrStatus(text,isError=false){
+  const el=$('#ocr-case-status');
+  if(!el)return;
+  if(!text){el.hidden=true;el.textContent='';el.classList.remove('is-error');return;}
+  el.hidden=false;
+  el.textContent=text;
+  el.classList.toggle('is-error',Boolean(isError));
+}
+
+function updateOcrSourceUI(){
+  const srcEl=$('#case-source-input'),btn=$('#ocr-source-toggle'),phoneEl=$('#ocr-preview-phone');
+  const isReddit=srcEl?.value==='reddit';
+  if(btn){
+    btn.textContent=isReddit?'Reddit (Orange)':'Direct / Other (Green)';
+    btn.classList.toggle('is-reddit',isReddit);
+  }
+  if(phoneEl)phoneEl.classList.toggle('is-reddit',isReddit);
+}
+
+function renderOcrPreview(data){
+  const preview=$('#ocr-case-preview');
+  if(!preview)return;
+  preview.hidden=false;
+  const form=$('#case-form');
+  const phone=data.phone||'';
+  if(form){
+    form.elements.scam_target_phone.value=phone;
+    form.elements.label.value=data.label||'';
+    form.elements.reason.value=data.reason||'';
+    form.elements.reason.setCustomValidity(window.innerWidth<=800?'':contextProblem(form.elements.reason.value)||'');
+    updateContextHint(form.elements.reason.value);
+    if(form.elements.source)form.elements.source.value=data.fromReddit?'reddit':'';
+  }
+  const phoneEl=$('#ocr-preview-phone');
+  if(phoneEl)phoneEl.textContent=data.phoneCandidates?.[0]?.display||phone||'No phone # found';
+  const titleEl=$('#ocr-preview-title');
+  if(titleEl)titleEl.textContent=data.label||'';
+  const reasonEl=$('#ocr-preview-reason');
+  if(reasonEl)reasonEl.textContent=data.reason||'';
+  const badge=$('#ocr-desc-badge');
+  if(badge)badge.hidden=!data.generatedDescription;
+  const choices=$('#ocr-phone-choices');
+  if(choices){
+    const cands=data.phoneCandidates||[];
+    if(cands.length>1){
+      choices.hidden=false;
+      choices.innerHTML=cands.map((c,i)=>`<button type="button" class="ocr-phone-chip ${i===0?'active':''}" data-phone="${esc(c.phone)}" data-display="${esc(c.display||c.phone)}">${esc(c.display||c.phone)}</button>`).join('');
+    }else{
+      choices.hidden=true;
+      choices.innerHTML='';
+    }
+  }
+  updateOcrSourceUI();
+}
+
+function resetCaseForm(){
+  caseOcrRevision++;scanningCaseImage=false;$('#save-case').disabled=false;
+  $('#pick-case-image').disabled=false;
+  editingCaseId=null;$('#case-form').reset();$('#case-form-title').textContent='Add a case';$('#save-case').textContent='Save case →';$('#cancel-edit').hidden=true;
+  if($('#case-source-input'))$('#case-source-input').value='';
+  if($('#case-image-input'))$('#case-image-input').value='';
+  if($('#ocr-case-preview'))$('#ocr-case-preview').hidden=true;
+  setOcrStatus('');
+  $('#case-form textarea').setCustomValidity('');
+  updateContextHint('');
+}
+function editCase(id){
+  const item=savedCases.find(c=>c.id===id);if(!item)return;
+  caseOcrRevision++;scanningCaseImage=false;$('#save-case').disabled=false;
+  $('#pick-case-image').disabled=false;
+  editingCaseId=id;const form=$('#case-form');form.elements.scam_target_phone.value=item.phone;form.elements.label.value=item.label;form.elements.reason.value=item.reason||'';form.elements.reason.setCustomValidity(contextProblem(form.elements.reason.value)||'');updateContextHint(form.elements.reason.value);
+  if(form.elements.source)form.elements.source.value=isRedditCase(item)?'reddit':'';
+  form.querySelector('[type=checkbox]').checked=true;$('#case-form-title').textContent='Edit case';$('#save-case').textContent='Save changes';$('#cancel-edit').hidden=false;
+  renderOcrPreview({phone:item.phone,label:item.label,reason:item.reason,fromReddit:isRedditCase(item)});
+  setOcrStatus('');
+  form.scrollIntoView({behavior:'instant',block:'center'});if(window.innerWidth>800)form.elements.reason.focus({preventScroll:true});
+}
+$('#cancel-edit').onclick=resetCaseForm;
+$('#case-form textarea').oninput=e=>{e.target.setCustomValidity(contextProblem(e.target.value)||'');updateContextHint(e.target.value);};
+$('#pick-case-image')?.addEventListener('click',()=>$('#case-image-input')?.click());
+$('#ocr-repick-btn')?.addEventListener('click',()=>$('#case-image-input')?.click());
+$('#ocr-source-toggle')?.addEventListener('click',()=>{
+  const src=$('#case-source-input');
+  if(!src)return;
+  src.value=src.value==='reddit'?'':'reddit';
+  updateOcrSourceUI();
+});
+$('#ocr-phone-choices')?.addEventListener('click',e=>{
+  const chip=e.target.closest('.ocr-phone-chip');
+  if(!chip)return;
+  const form=$('#case-form');
+  if(form)form.elements.scam_target_phone.value=chip.dataset.phone||'';
+  if($('#ocr-preview-phone'))$('#ocr-preview-phone').textContent=chip.dataset.display||chip.dataset.phone||'';
+  $('#ocr-phone-choices').querySelectorAll('.ocr-phone-chip').forEach(b=>b.classList.toggle('active',b===chip));
+});
+$('#case-image-input')?.addEventListener('change',async e=>{
+  const file=e.target.files?.[0];
+  if(!file)return;
+  e.target.value='';
+  const revision=++caseOcrRevision;
+  scanningCaseImage=true;$('#save-case').disabled=true;
+  const form=$('#case-form');
+  for(const name of ['scam_target_phone','label','reason'])form.elements[name].value='';
+  form.elements.reason.setCustomValidity('');
+  $('#ocr-case-preview').hidden=true;
+  const pickBtn=$('#pick-case-image');
+  if(pickBtn)pickBtn.disabled=true;
+  setOcrStatus('Scanning screenshot with OCR and extracting phone # + case details…');
+  try{
+    const dataUrl=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(reader.result);
+      reader.onerror=()=>reject(new Error('Could not read selected image file.'));
+      reader.readAsDataURL(file);
+    });
+    const res=await api('/api/cases/ocr',{method:'POST',body:JSON.stringify({image:dataUrl,filename:file.name||'screenshot.png'})});
+    if(revision!==caseOcrRevision)return;
+    renderOcrPreview(res);
+    if(!res.phone){
+      setOcrStatus('No valid phone number found in that image. Please try another screenshot.',true);
+    }else{
+      setOcrStatus('Extracted phone # and case details! Confirm below and tap Save case.');
+    }
+  }catch(err){
+    if(revision!==caseOcrRevision)return;
+    setOcrStatus(err.message||'Could not scan image.',true);
+    message(err.message||'Could not scan image.',true);
+  }finally{
+    if(revision===caseOcrRevision){scanningCaseImage=false;$('#save-case').disabled=false;}
+    if(revision===caseOcrRevision&&pickBtn)pickBtn.disabled=false;
+  }
+});
+for(const event of ['wheel','touchmove','pointerdown','keydown'])window.addEventListener(event,()=>{scrollIntent++;},{passive:true});
+let savingCase=false;
+$('#case-form').onsubmit=e=>{
+  e.preventDefault();if(savingCase||scanningCaseImage)return;
+  const intentAtSave=scrollIntent,editId=editingCaseId;
+  action(async()=>{
+    savingCase=true;$('#save-case').disabled=true;
+    try{
+      const d=Object.fromEntries(new FormData(e.target)),p=normalizePhone(d.scam_target_phone||'');
+      if(!p||!/^\+[1-9]\d{7,14}$/.test(p))throw new Error(window.innerWidth<=800?'Please insert a screenshot with a valid phone number first.':'Please enter a valid phone number.');
+      const problem=contextProblem(d.reason);if(problem)throw new Error(problem);
+      d.phone=p;delete d.scam_target_phone;
+      d.fromReddit=d.source==='reddit';
+      const created=await api(editId?'/api/cases/'+editId:'/api/cases',{method:editId?'PATCH':'POST',body:JSON.stringify({...d,confirmed:true})});
+      resetCaseForm();message(editId?'Case updated.':'Case saved: '+p);await refresh({selectCaseId:created.id});
+      // A delayed response must not override navigation the user began meanwhile.
+      if(scrollIntent===intentAtSave){
+        if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
+        window.scrollTo({top:0,left:0,behavior:'instant'});
+      }
+    }finally{savingCase=false;$('#save-case').disabled=false;}
+  });
+};
+
+$('#trash-track')?.addEventListener('click',e=>{
+  const rBtn=e.target.closest('.trash-restore');
+  if(rBtn){
+    action(async()=>{
+      await api('/api/cases/'+rBtn.dataset.id+'/restore',{method:'POST'});
+      message('Restored number to active cases');
+      refresh({selectCaseId:rBtn.dataset.id});
+    });
+    return;
+  }
+  const dBtn=e.target.closest('.trash-del');
+  if(dBtn){
+    if(confirm('Permanently delete this inactive number?'))action(async()=>{
+      await api('/api/trash/'+dBtn.dataset.id,{method:'DELETE'});
+      message('Permanently deleted');
+      refresh();
+    });
+    return;
+  }
+  const card=e.target.closest('.wagon-card');
+  if(card&&card.dataset.trashIndex!==undefined){
+    setTrashIndex(Number(card.dataset.trashIndex));
+  }
+});
+bindSnappyCarousel({
+  trackSelector:'#trash-track',
+  indexAttr:'trashIndex',
+  getIndex:()=>currentTrashIndex,
+  setIndex:idx=>{currentTrashIndex=idx;},
+  scrollToIndex:scrollTrash,
+  updateSelection:updateTrashSelection
+});
+
+$('#wagon-prev')?.addEventListener('click',()=>setWagonIndex(currentWagonIndex-1));
+$('#wagon-next')?.addEventListener('click',()=>setWagonIndex(currentWagonIndex+1));
+$('#trash-prev')?.addEventListener('click',()=>setTrashIndex(currentTrashIndex-1));
+$('#trash-next')?.addEventListener('click',()=>setTrashIndex(currentTrashIndex+1));
+
+$('#bar-case-del')?.addEventListener('click',e=>{
+  const id=e.target.dataset.id||lastCalledCase?.id;
+  if(!id)return;
+  action(async()=>{
+    await archiveCase(id);
+    const pill=$('#active-case-bar-pill');
+    if(pill)pill.hidden=true;
+  });
+});
+
+$('#cancel-queue')?.addEventListener('click',()=>action(async()=>{
+  await api('/api/queue/cancel',{method:'POST'}).catch(()=>{});
+  if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
+  const left=repeatQueue.remaining;
+  repeatQueue.remaining=0;repeatQueue.caseId=null;
+  updateQueueUI();
+  message(`Queue canceled (${left} remaining calls aborted).`);
+}));
+
+$('#switch-to-live-ai')?.addEventListener('click',()=>action(async()=>{
+  if(!active)return;
+  await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'cancel-voicemail'})});
+  if(activeDuoPartnerId&&!endedCallIds.has(activeDuoPartnerId)){
+    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:activeDuoPartnerId,action:'cancel-voicemail'})}).catch(()=>{});
+  }
+  const current=callViews.get(active);
+  if(current)current.directVoicemail=false;
+  repeatQueue.directVoicemail=false;
+  updateQueueUI();
+  message('Switched active call to live AI conversation.');
+}));
+
+if($('#switch-duo'))$('#switch-duo').onclick=()=>switchToDuoPartner('Operator switched Duo Line');
+
+if($('#empty-trash')){
+  $('#empty-trash').onclick=()=>{
+    if(confirm('Empty entire recycle bin?'))action(async()=>{
+      await api('/api/trash',{method:'DELETE'});
+      message('Recycle bin emptied');
+      refresh();
+    });
+  };
+}
+
+async function hangupTone(){
+  await audioReady();if(!audioContext||audioContext.state!=='running')return;
+  const now=audioContext.currentTime;
+  const gvTones=[{f:493.88,dur:0.13,gap:0.02},{f:392.00,dur:0.26,gap:0}];
+  let start=now;
+  for(const tone of gvTones){
+    const osc=audioContext.createOscillator(),gain=audioContext.createGain();
+    osc.type='sine';osc.frequency.setValueAtTime(tone.f,start);
+    gain.gain.setValueAtTime(0,start);gain.gain.linearRampToValueAtTime(0.15,start+0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001,start+tone.dur);
+    osc.connect(gain);gain.connect(monitorGain||audioContext.destination);
+    osc.start(start);osc.stop(start+tone.dur);
+    osc.onended=()=>{try{osc.disconnect();gain.disconnect();}catch{}};
+    start+=tone.dur+tone.gap;
+  }
+}
+
+$('#stop').onclick=()=>action(async()=>{
+  if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
+  repeatQueue.remaining=0;
+  activeDuoPartnerId=null;
+  const hadCall=!!active;
+  void audioReady({gesture:true});
+  const d=await api('/api/hangup',{method:'POST'});
+  if(d.ok&&hadCall&&audioEnabled)void hangupTone();
+  await refresh();
+  message(d.error||(hadCall?'Call ended. Ready for the next call.':'No active call.'));
+});
+
+async function sendPinDigits(){
+  const input=$('#dtmf-input');
+  if(!input)return;
+  const val=String(input.value||'').trim();
+  if(!val){message('Enter PIN or digits first (e.g. 1, 5, #).',true);return;}
+  if(!active){message('No active call to send tones to.',true);return;}
+  try{
+    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digits:val})});
+    message(`Sent tones: ${val} — AI paused, you have control`);
+    input.value='';
+  }catch(e){message(e.message||'Failed to send tones',true);}
+}
+if($('#send-dtmf'))$('#send-dtmf').onclick=()=>void sendPinDigits();
+if($('#dtmf-input'))$('#dtmf-input').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();void sendPinDigits();}};
+
+function playLocalDtmf(digit){
+  if(!audioEnabled||!audioContext||audioContext.state!=='running')return;
+  const freqs={'1':[697,1209],'2':[697,1336],'3':[697,1477],'4':[770,1209],'5':[770,1336],'6':[770,1477],'7':[852,1209],'8':[852,1336],'9':[852,1477],'*':[941,1209],'0':[941,1336],'#':[941,1477]}[digit];
+  if(!freqs)return;
+  try{
+    const now=audioContext.currentTime,g=audioContext.createGain();
+    g.gain.setValueAtTime(.06,now);g.gain.setValueAtTime(0,now+.12);
+    g.connect(monitorGain||audioContext.destination);
+    for(const f of freqs){
+      const osc=audioContext.createOscillator();osc.frequency.value=f;osc.connect(g);
+      osc.start(now);osc.stop(now+.12);osc.onended=()=>osc.disconnect();
+    }
+  }catch{}
+}
+
+$('#dial-keypad')?.addEventListener('click',e=>{
+  const btn=e.target.closest('.keypad-key');
+  if(!btn)return;
+  const key=btn.dataset.key;
+  if(!key)return;
+  void audioReady({gesture:true});
+  btn.classList.add('keypad-active');
+  setTimeout(()=>btn.classList.remove('keypad-active'),150);
+  playLocalDtmf(key);
+  if(!active){message('No active call to send tones to.',true);return;}
+  void action(async()=>{
+    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digit:key})});
+    message('Sent tone: '+key+' — AI paused, you have control');
+  });
+});
+
+if($('#play-default-voice'))$('#play-default-voice').onclick=()=>action(async()=>{
+  void audioReady({gesture:true});
+  if(!active){message('No active call to speak on.',true);return;}
+  try{
+    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'speak'})});
+    message('Speaking callback info[REDACTED-PHONE])…');
+  }catch(e){message(e.message||'Failed to trigger speech',true);}
+});
+$('#clear-data').onclick=()=>{
+  if(confirm('Delete local cases, recycle bin, and activity?'))action(async()=>{
+    await api('/api/data',{method:'DELETE'});
+    refresh();
+  });
+};
+
+setInterval(()=>{void api('/api/heartbeat',{method:'POST'}).catch(()=>{});void refresh();},15000);
+
+const wakeBtn=$('#wake-lock-pill');
+if(wakeBtn)wakeBtn.onclick=()=>{if(wakeLock&&!wakeLock.released)releaseWakeLock();else void requestWakeLock();};
+['click','touchstart','touchend','pointerdown'].forEach(ev=>window.addEventListener(ev,()=>{
+  if(!wakeLock||wakeLock.released)void requestWakeLock();
+  if(audioEnabled&&(!audioContext||audioContext.state!=='running'))void recoverMonitorAudio();
+},{passive:true}));
+$('#audio-health')?.addEventListener('click',()=>{if(audioEnabled&&audioContext?.state!=='running')void recoverMonitorAudio();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();void requestWakeLock();void refresh();}});
+window.addEventListener('pageshow',()=>{if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();void refresh();});
+window.addEventListener('focus',()=>{void refresh();});
+window.addEventListener('pagehide',()=>{trialStream?.getTracks().forEach(t=>t.stop());});
+if($('#phone-input'))$('#phone-input').value='';
+function syncTranscriptDesktop(){const panel=$('#transcript-panel');if(panel&&window.innerWidth>800)panel.open=true;}
+syncTranscriptDesktop();
+window.addEventListener('resize',syncTranscriptDesktop,{passive:true});
+void refresh();
+
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'){
+    if(audioEnabled){void audioReady();ensureKeepAlive();}
+    if(wakeLock===null)void requestWakeLock();
+  }
+});
+
+function triggerCallForCase(caseId){
+  const total=getRepeatCount(caseId),directVm=isDirectVm(caseId);
+  if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
+  const step=directVm?2:1;
+  repeatQueue={caseId,total,remaining:total>step?total-step:0,directVoicemail:directVm,timer:null};
+  callCaseId(caseId,{directVoicemail:directVm,count:total,duo:directVm});
+}

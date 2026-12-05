@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.scam-defense.dashboard</string>
+<key>ProgramArguments</key><array>
+<string>/opt/homebrew/bin/node</string><string>--env-file-if-exists=/Users/avanek/Documents/AI Projects/Scam-Defense-Dashboard/.env</string><string>/Users/avanek/Documents/AI Projects/Scam-Defense-Dashboard/server.mjs</string>
+</array>
+<key>WorkingDirectory</key><string>/Users/avanek</string>
+<key>RunAtLoad</key><true/>
+<key>ExitTimeOut</key><integer>30</integer>
+<key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>/private/tmp/scam-defense-dashboard-service.log</string>
+<key>StandardErrorPath</key><string>/private/tmp/scam-defense-dashboard-service-error.log</string>
+</dict></plist>

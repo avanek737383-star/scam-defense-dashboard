@@ -1,0 +1,171 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Scam Defense Dashboard</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="icon" type="image/png" sizes="64x64" href="/favicon.png"><link rel="alternate icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="stylesheet" href="/style.css"></head><body>
+<audio id="ios-silent-player" playsinline loop preload="auto" src="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQQAAAAAAA=="></audio>
+<main id="app"><header><div><p class="eyebrow">PRIVATE / SUPERVISED</p><h1>Scam Defense <span>Dashboard</span></h1></div><div class="header-actions"><button id="wake-lock-pill" type="button" class="pill-awake" title="Screen Wake Lock keeps your display on while using the dashboard">☀️ Screen Awake</button></div></header>
+
+<div class="message-row"><p id="message" role="status" class="muted"></p><button id="undo-remove" type="button" hidden>Undo</button></div>
+
+<section class="panel call-workspace">
+  <div class="live-status">
+    <div class="panel-head">
+      <div>
+        <h2 id="character-label">Ready to call</h2>
+      </div>
+      <div class="header-status-cluster">
+        <div id="active-case-bar-pill" class="active-target-pill" hidden>
+          <span class="bar-target-icon">🎯</span>
+          <span id="bar-case-phone" class="bar-phone"></span>
+          <span id="bar-case-label" class="bar-label muted"></span>
+          <button id="bar-case-del" type="button" class="btn-pill-del" title="Move this target to Inactive Recycle Bin">✕ Move to Bin</button>
+        </div>
+        <span id="session-pill" class="pill slate" hidden style="display:none">No active call</span>
+      </div>
+    </div>
+    <p id="call-status" class="muted">Choose a saved case to call.</p>
+    <div class="live-controls-row">
+      <div class="audio-controls">
+        <button id="enable-audio" type="button" role="switch" aria-checked="false">Sound off</button>
+        <button id="test-sound" type="button" disabled>Test sound</button>
+        <span id="ai-status" class="pill slate">Checking AI…</span>
+        <p id="audio-health" class="muted" role="status">Sound off · transcription still works.</p>
+      </div>
+      <div class="call-controls-right">
+        <div class="pin-input-group desktop-pin-group">
+          <input id="dtmf-input" type="text" maxlength="20" placeholder="PIN / digits (Enter to send)" autocomplete="off" title="Enter PIN or IVR digits to dial (e.g. 1, 5, #)">
+          <button id="send-dtmf" type="button" class="btn-dtmf" title="Send DTMF tones">Send ⌁</button>
+        </div>
+        <div class="call-main-buttons">
+          <button id="stop" class="stop" title="Hang up current call">■ Hang up call</button>
+          <button id="play-default-voice" type="button" class="btn-voice" title="Speaks name, callback number[REDACTED-PHONE]), and address">▶ Speak callback info</button>
+          <button id="cancel-queue" type="button" class="btn-cancel-queue" hidden title="Cancel the remaining queued calls">⏹ Cancel Queue (<span id="queue-count">0</span> left)</button>
+          <button id="switch-to-live-ai" type="button" class="btn-switch-live" hidden title="Cancel direct voicemail mode and switch directly to live conversational AI">⚡ Switch to Live AI (Cancel VM)</button>
+          <button id="switch-duo" type="button" class="btn-switch-duo" hidden title="Switch monitoring between Duo lines">🔁 Switch to Duo Line 2</button>
+        </div>
+      </div>
+    </div>
+    <details id="transcript-panel" open><summary>Live transcript <span class="muted small-help">— tap to collapse</span></summary><div id="transcript" class="transcript" aria-live="polite"></div></details>
+    <div class="call-actions-bar">
+      <div id="dial-keypad" class="dial-keypad" aria-label="Touch keypad">
+        <button type="button" class="keypad-key" data-key="1">1</button>
+        <button type="button" class="keypad-key" data-key="2">2<small>ABC</small></button>
+        <button type="button" class="keypad-key" data-key="3">3<small>DEF</small></button>
+        <button type="button" class="keypad-key" data-key="4">4<small>GHI</small></button>
+        <button type="button" class="keypad-key" data-key="5">5<small>JKL</small></button>
+        <button type="button" class="keypad-key" data-key="6">6<small>MNO</small></button>
+        <button type="button" class="keypad-key" data-key="7">7<small>PQRS</small></button>
+        <button type="button" class="keypad-key" data-key="8">8<small>TUV</small></button>
+        <button type="button" class="keypad-key" data-key="9">9<small>WXYZ</small></button>
+        <button type="button" class="keypad-key" data-key="*">*</button>
+        <button type="button" class="keypad-key" data-key="0">0<small>+</small></button>
+        <button type="button" class="keypad-key" data-key="#">#</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="lower-grid carousel-split-grid" id="case-lists-grid">
+  <section class="panel wagon-panel" id="case-wagon-panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">CASE CAROUSEL</p>
+        <h2>Target Wagon</h2>
+      </div>
+      <div class="wagon-head-actions">
+        <div class="carousel-nav-btns" aria-label="Case navigation">
+          <button id="wagon-prev" type="button" class="carousel-nav-btn" aria-label="Previous case" title="Previous case">&lt;</button>
+          <button id="wagon-next" type="button" class="carousel-nav-btn" aria-label="Next case" title="Next case">&gt;</button>
+        </div>
+        <span id="case-count" class="count">0</span>
+      </div>
+    </div>
+    <div id="wagon-track" class="wagon-track"><div class="empty small"><p class="muted">No cases saved yet. Add a case below.</p></div></div>
+  </section>
+
+  <section class="panel wagon-panel" id="recycle-bin">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">RECYCLE BIN</p>
+        <h2>Inactive numbers</h2>
+      </div>
+      <div class="trash-head-actions">
+        <div class="carousel-nav-btns" aria-label="Inactive numbers navigation">
+          <button id="trash-prev" type="button" class="carousel-nav-btn" aria-label="Previous inactive number" title="Previous inactive number">&lt;</button>
+          <button id="trash-next" type="button" class="carousel-nav-btn" aria-label="Next inactive number" title="Next inactive number">&gt;</button>
+        </div>
+        <span id="trash-count" class="count">0</span>
+        <button id="empty-trash" type="button" class="text-button" title="Permanently delete all inactive numbers" hidden>Empty bin</button>
+      </div>
+    </div>
+    <p class="muted small-help">Soft remembrance for numbers verified disconnected or dead. Restore anytime.</p>
+    <div id="trash-track" class="wagon-track"><div class="empty small"><p class="muted">No inactive numbers in recycle bin.</p></div></div>
+  </section>
+</div>
+
+<div class="lower-grid" id="case-entry-grid">
+  <section class="panel" id="confirm-case-panel">
+    <div class="panel-head"><div><p class="eyebrow">CASE DETAILS</p><h2 id="case-form-title">Add a case</h2></div></div>
+    <form id="case-form">
+      <div class="case-manual-fields">
+        <label>Phone number
+          <input name="scam_target_phone" id="phone-input" type="tel" inputmode="tel" value="" placeholder="e.g. 983.220.2438, (877) 682-7985, or +15551234567" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" required>
+        </label>
+        <label>Case label
+          <input name="label" maxlength="100" placeholder="e.g. Resort scam, T-Mobile imposter" required>
+        </label>
+        <label>Case context <span class="muted small-help">(required · wrap exact error text in &ldquo;quotes&rdquo; to relay only when asked)</span>
+          <textarea name="reason" maxlength="500" required placeholder="Describe what the message claims and why we are calling. Wrap any exact error text in &quot;quotes&quot; to relay only when asked. Use words, not links."></textarea>
+        </label>
+        <div id="case-context-hint" role="alert" hidden></div>
+        <label>Number source
+          <select name="source" id="case-source-input">
+            <option value="">Direct / Other (Green)</option>
+            <option value="reddit">Reddit (Orange)</option>
+          </select>
+        </label>
+      </div>
+      <div class="mobile-ocr-entry" id="mobile-ocr-entry">
+        <input type="file" id="case-image-input" accept="image/*" hidden>
+        <button type="button" id="pick-case-image" class="ocr-upload-btn">📷 Insert Screenshot / Photo</button>
+        <p class="muted small-help ocr-help-text">Upload a Reddit r/scamnumbers or message screenshot — phone # &amp; case info are extracted automatically.</p>
+        <div id="ocr-case-status" class="ocr-status" hidden></div>
+        <div id="ocr-case-preview" class="ocr-preview" hidden>
+          <div class="ocr-preview-row">
+            <span class="ocr-preview-label">Phone #</span>
+            <strong id="ocr-preview-phone" class="ocr-preview-phone"></strong>
+          </div>
+          <div id="ocr-phone-choices" class="ocr-phone-choices" hidden></div>
+          <div class="ocr-preview-row">
+            <span class="ocr-preview-label">Case Title</span>
+            <span id="ocr-preview-title" class="ocr-preview-text"></span>
+          </div>
+          <div class="ocr-preview-row">
+            <span class="ocr-preview-label">Description <small id="ocr-desc-badge" class="ocr-auto-badge" hidden>Auto from title</small></span>
+            <span id="ocr-preview-reason" class="ocr-preview-text muted"></span>
+          </div>
+          <div class="ocr-preview-footer">
+            <button type="button" id="ocr-source-toggle" class="ocr-source-pill">Direct (Green)</button>
+            <button type="button" id="ocr-repick-btn" class="text-button">Choose another image</button>
+          </div>
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" required>I confirm this is a verified case or a permitted test.</label>
+      <button id="save-case">Save case →</button><button id="cancel-edit" class="ghost" type="button" hidden>Cancel editing</button>
+    </form>
+  </section>
+  <section class="panel" id="recent-activity" hidden>
+    <div>
+      <div class="panel-head"><h2>Recent activity</h2><button id="clear-data" class="text-button">Delete local data</button></div>
+      <div id="events" class="events"></div>
+    </div>
+  </section>
+</div>
+
+<section class="panel stats-bar" id="telemetry-stats-bar">
+  <div class="stat-pill"><span class="stat-icon">📞</span><div><strong id="stat-total-calls">0</strong><small>Calls Placed</small></div></div>
+  <div class="stat-pill"><span class="stat-icon">⏱️</span><div><strong id="stat-total-time">0m 0s</strong><small>Total Airtime</small></div></div>
+  <div class="stat-pill"><span class="stat-icon">📼</span><div><strong id="stat-total-voicemails">0</strong><small>Voicemails Left</small></div></div>
+  <div class="stat-pill"><span class="stat-icon">🎯</span><div><strong id="stat-active-targets">0</strong><small>Active Targets</small></div></div>
+</section>
+
+<footer><span>Scam Defense Dashboard · v0.2</span><span>Local dialogue, recognition, and speech</span></footer>
+</main>
+<script src="/phone-format.js"></script><script src="/app.js"></script></body></html>

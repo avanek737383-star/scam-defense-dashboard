@@ -1,0 +1,5 @@
+.env
+Login details.txt
+data/
+node_modules/
+.DS_Store

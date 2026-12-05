@@ -1,0 +1,15 @@
+{
+  "name": "scam-defense-dashboard",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Private supervised phone dashboard using the on-device Apple model",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test tests/voice.test.mjs tests/call-state.test.mjs tests/profile.test.mjs tests/server.test.mjs tests/enhancements.test.mjs tests/case-ocr.test.mjs tests/case-notes.test.mjs tests/improvements.test.mjs",
+    "test:ui": "node --test tests/ui.test.mjs tests/monitor-live.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.22.0"
+  }
+}

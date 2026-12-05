@@ -1,0 +1,336 @@
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText } from './audio.mjs';
+
+export class VoiceSession {
+  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
+    Object.assign(this,{send,broadcast,onError,onVoicemail,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,telephonyToneHangupMs,profile,stt,llm,tts});
+    this.detector=new EndpointDetector({silenceMs});
+    this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;
+    this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
+    this.lastThinkingCue='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
+    this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;
+    this.everVoiced=false;this.firstVoiceAt=0;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
+  }
+  emit(type,data={}) { this.broadcast({type,...data}); }
+  cancelIdle() { clearTimeout(this.idleTimer); }
+  pauseCallerSilence() {
+    clearTimeout(this.silenceTimer);this.silenceTimer=null;
+    if(this.silenceTickAt){this.callerSilenceMs+=Math.max(0,Date.now()-this.silenceTickAt);this.silenceTickAt=0;}
+  }
+  resetCallerSilence() {
+    clearTimeout(this.silenceTimer);this.silenceTimer=null;
+    this.callerSilenceMs=0;this.silenceTickAt=0;
+  }
+  resumeCallerSilence() {
+    clearTimeout(this.silenceTimer);this.silenceTimer=null;
+    if(this.closed||this.mode!=='ai'||this.finishing||this.playing||this.busy||this.silenceTimedOut||!this.silenceHangupMs||this.silenceHangupMs<=0)return;
+    const remaining=Math.max(0,this.silenceHangupMs-this.callerSilenceMs);
+    this.silenceTickAt=Date.now();
+    this.silenceTimer=setTimeout(()=>{
+      this.silenceTimer=null;
+      if(this.closed||this.mode!=='ai'||this.finishing||this.playing||this.busy||this.silenceTimedOut)return;
+      if(this.detector.talking&&Date.now()-this.lastVoicedAt<2000){this.resumeCallerSilence();return;}
+      this.silenceTimedOut=true;
+      void Promise.resolve().then(()=>this.onSilenceTimeout()).catch(this.onError);
+    },remaining);
+    this.silenceTimer.unref?.();
+  }
+  armIdle() {
+    this.cancelIdle();
+    this.resumeCallerSilence();
+    if(this.closed||this.mode!=='ai'||this.finishing||this.followups>=1||!this.history.some(m=>m.role==='assistant'))return;
+    this.idleTimer=setTimeout(()=>{
+      if(this.closed||this.mode!=='ai'||this.finishing)return;
+      if(this.busy||this.playing||this.detector.talking){this.armIdle();return;}
+      this.followups++;
+      void this.greet("Hello? Are you still there?",{followup:true});
+    },this.idleMs);
+    this.idleTimer.unref?.();
+  }
+  startGreeting(text=GREETING,delayMs=3500) {
+    clearTimeout(this.greetingTimer);
+    this.resumeCallerSilence();
+    this.greetingTimer=setTimeout(()=>{
+      if(this.closed||this.mode!=='ai'||this.heardSpeech||this.history.length)return;
+      // A fast carrier announcement (e.g. "mailbox is full") may already be
+      // mid-transcription: never greet over it. Wait for the first turn to be
+      // classified before speaking (hard cap so we never sit silent forever).
+      if(this.everVoiced&&!this.firstTurnResolved&&(this.detector.talking||this.pending||this.busy)&&Date.now()-this.firstVoiceAt<12000){this.startGreeting(text,1200);return;}
+      // Ringback/dial tones in the last moments mean the line has not really
+      // been answered yet; greet into a live line, not into tones.
+      if(this.lastToneAt&&Date.now()-this.lastToneAt<2500){this.startGreeting(text,1200);return;}
+      if(this.detector.talking||this.busy||this.playing||this.voiceFrames>=2){this.startGreeting(text,1200);return;}
+      void this.greet(text);
+    },delayMs);
+    this.greetingTimer.unref?.();
+  }
+  interrupt() {
+    const wasPlaying=this.playing,playDur=Date.now()-(this.playStartTime||0);
+    this.cancelIdle();this.pauseCallerSilence();this.epoch++;this.controller?.abort();this.mark=null;clearTimeout(this.playbackTimer);
+    this.send({event:'clear'});this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.frames=0;
+    if(wasPlaying&&playDur<2000&&this.history.at(-1)?.role==='assistant')this.history.pop();
+    this.emit('clear');if(!this.closed)this.emit('status',{status:'Listening'});
+  }
+  setMode(mode) {
+    if(!['ai','paused','human'].includes(mode))throw new Error('Invalid mode');
+    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.pending=null;this.detector.reset();this.emit('mode',{mode});
+    if(mode==='ai')this.armIdle();else this.resetCallerSilence();
+  }
+  async greet(text=GREETING,{followup=false}={}) {
+    if(this.closed||this.mode!=='ai'||this.busy||this.playing||this.detector.talking||this.frames>0||(!followup&&(this.heardSpeech||this.history.length)))return;
+    const controller=new AbortController();this.controller=controller;this.busy=true;this.greetingPreparing=true;this.pauseCallerSilence();
+    try { await this.speak(text,this.epoch,controller.signal,{greeting:true}); }
+    catch(e) { if(e.name!=='AbortError')this.onError(e); }
+    finally { this.greetingPreparing=false;this.busy=false;if(this.controller===controller)this.controller=null;if(this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
+  }
+  async speakDirect(text) {
+    clearTimeout(this.greetingTimer);
+    this.cancelIdle();
+    this.interrupt();
+    this.mode='ai';
+    this.pending=null;
+    this.detector.reset();
+    const controller=new AbortController();
+    this.controller=controller;
+    this.busy=true;
+    this.pauseCallerSilence();
+    try {
+      await this.speak(text,this.epoch,controller.signal,{allowPaused:true,remember:true,final:true});
+    } catch(e) {
+      if(e.name!=='AbortError')this.onError(e);
+    } finally {
+      this.busy=false;
+      if(this.controller===controller)this.controller=null;
+      if(this.pending)void this.drain();
+      else if(!this.playing)this.armIdle();
+    }
+  }
+  async sendDtmf(digit) {
+    const audio=dtmfTone(digit);if(!audio||this.closed)return;
+    this.emit('transcript',{role:'ai',text:`[Tone: ${digit}]`});
+    for(let i=0;i<audio.length;i+=1600){if(this.closed)return;const chunk=audio.subarray(i,i+1600);this.send({event:'media',media:{payload:chunk.toString('base64')}});this.emit('audio',{track:'ai',payload:chunk.toString('base64')});}
+    await new Promise(r=>setTimeout(r,400));
+  }
+  receive(bytes) {
+    if(this.closed)return;
+    this.emit('audio',{track:'caller',payload:bytes.toString('base64')});
+    if(this.mode!=='ai'||this.finishing)return;
+    const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;
+    const energy=Math.sqrt(sum/Math.max(1,pcm.length));
+    const beepTone=detectBeep(bytes),telephonyTone=detectTelephonyTone(bytes),tone=beepTone||telephonyTone;
+    const voiced=energy>=this.detector.threshold&&!tone;
+    if(voiced){
+      this.lastVoicedAt=Date.now();
+      if(!this.everVoiced){this.everVoiced=true;this.firstVoiceAt=Date.now();}
+    }
+    if(tone)this.lastToneAt=Date.now();
+    if(telephonyTone&&!this.playing){
+      this.telephonyToneMs+=bytes.length/8;
+      if(!this.telephonyToneTimedOut&&this.telephonyToneHangupMs>0&&this.telephonyToneMs>=this.telephonyToneHangupMs){
+        this.telephonyToneTimedOut=true;
+        this.emit('status',{status:'Dial tone detected on answered line; hanging up'});
+        void Promise.resolve().then(()=>this.onTelephonyToneTimeout()).catch(this.onError);
+      }
+    }else if(voiced){
+      this.telephonyToneMs=0;
+    }
+    this.voiceFrames=voiced?this.voiceFrames+bytes.length/160:0;
+    if(this.voiceFrames>=2){
+      this.resetCallerSilence();
+      if(!this.playing&&!this.busy)this.resumeCallerSilence();
+    }
+    if(this.voiceFrames>=5){
+      this.heardSpeech=true;clearTimeout(this.greetingTimer);this.cancelIdle();this.onFirstSpeech();
+    }
+    // Playback protection takes precedence even while a thinking cue is playing.
+    // Do not feed quiet echo into recognition as if it were a new caller turn.
+    if(this.playing){
+      const elapsed=Date.now()-this.playStartTime;
+      const isVoiceEnergy=energy>=1350;
+      // The greeting yields almost immediately: never talk over the person
+      // who answered. Thinking cues stay responsive. A real answer holds
+      // the floor: cutting one off takes loud, sustained speech.
+      const graceMs=this.playKind==='greeting'?200:650;
+      const framesNeeded=this.playKind==='greeting'?5:(this.playInterim?12:22);
+      this.playBargeFrames=elapsed>graceMs&&voiced&&isVoiceEnergy?this.playBargeFrames+bytes.length/160:Math.max(0,this.playBargeFrames-1);
+      if(this.playBargeFrames<framesNeeded)return;
+      this.interrupt();this.detector.reset();
+    }else if(this.busy){
+      this.frames=voiced&&energy>=1350?this.frames+bytes.length/160:Math.max(0,this.frames-1);
+      if((this.greetingPreparing&&voiced)||this.frames>=6)this.interrupt();
+    }else this.frames=0;
+    if(tone)return;
+    const {utterance}=this.detector.feed(bytes);
+    if(utterance){this.pending=utterance;void this.drain();}
+    else if(this.detector.talking&&voiced&&this.detector.silence===0)this.breathPlayed=false;
+    // A breath the moment the caller pauses (~350 ms in), before endpointing,
+    // transcription, or generation: the line never sounds empty while we think.
+    if(!utterance&&this.detector.talking&&this.detector.silence>=350&&!this.breathPlayed&&!this.playing&&!this.busy&&!this.finishing&&this.history.some(m=>m.role==='assistant')){
+      this.breathPlayed=true;
+      const b=breathAudio();
+      for(let i=0;i<b.length;i+=1600){if(this.closed)break;const chunk=b.subarray(i,i+1600),payload=chunk.toString('base64');this.send({event:'media',media:{payload}});this.emit('audio',{track:'ai',payload});}
+    }
+  }
+  async drain() {
+    if(this.busy||this.playing||!this.pending||this.closed||this.mode!=='ai'||this.finishing)return;
+    this.cancelIdle();this.pauseCallerSilence();this.busy=true;
+    const input=this.pending;this.pending=null;const epoch=this.epoch,controller=new AbortController();this.controller=controller;
+    let cueTimer,cuePromise;
+    try {
+      // Ringback/dial-tone cadence that slips past the per-frame tone check
+      // can endpoint into a fake utterance of pure tone. If most of the
+      // buffer is telephony tone, drop it silently instead of transcribing
+      // noise into UNCLEAR turns or letting the model answer tones.
+      let toneFrames=0,totalFrames=0;
+      for(let off=0;off+160<=input.length;off+=160){totalFrames++;const frame=input.subarray(off,off+160);if(detectTelephonyTone(frame)||detectBeep(frame))toneFrames++;}
+      if(totalFrames>=10&&toneFrames/totalFrames>0.6){this.emit('status',{status:'Ignored telephony tones (no speech)'});return;}
+      this.emit('status',{status:'Listening completed; recognizing speech'});
+      const text=await this.stt(input,{signal:controller.signal}),clean=String(text||'').replace(/[^a-z0-9]/gi,'').toLowerCase();
+      if(this.epoch!==epoch||this.mode!=='ai')return;
+      const durationMs=Math.round(input.length/8);
+      if(!text||clean.length<3||(this.history.length===0&&['you','the','um','uh','a','to'].includes(clean))){
+        this.emit('transcript',{role:'caller',kind:'unclear',text:'No clear words recognized. This may be noise or speech the configured recognizer could not transcribe.',durationMs});
+        return;
+      }
+      // Phantom-turn guard: Whisper can invent a lone short word ("Bye.")
+      // from a click or near-silence. A one-word stub on faint, brief audio
+      // is not a person speaking; never let it steer or end the call.
+      if(/^(bye|good ?bye|thank you|thanks|you|ok|okay|yes|hello|hi|hey)$/.test(clean)){
+        const pcm=decodeMuLaw(input);let sumSq=0;for(const sample of pcm)sumSq+=sample*sample;
+        const rms=Math.sqrt(sumSq/Math.max(1,pcm.length));
+        if(durationMs<1100&&rms<650){
+          this.emit('transcript',{role:'caller',kind:'unclear',text:'No clear words recognized. This may be noise or speech the configured recognizer could not transcribe.',durationMs});
+          return;
+        }
+      }
+      // A truncated carrier announcement is the first half of a voicemail
+      // greeting, not a person: hold the turn so the rest of the greeting
+      // (and the beep) can take the voicemail path instead of being answered.
+      if(isCarrierFragment(text)){
+        this.carrierSuspect=true;
+        this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
+        this.emit('status',{status:'Carrier announcement detected; listening for the greeting and beep'});
+        return;
+      }
+      // Call screening (Google Voice) is not voicemail: state just a first
+      // name and stay on the line so the callee can choose to connect.
+      if(isCallScreeningPrompt(text)&&!this.screeningNamed){
+        this.screeningNamed=true;
+        this.emit('transcript',{role:'caller',text,kind:'screening',durationMs});
+        this.emit('status',{status:'Call screening prompt; stating my name and waiting to be connected'});
+        await this.speak(String(this.profile?.name||'Arthur').split(' ')[0],epoch,controller.signal,{remember:true});
+        return;
+      }
+      // Voicemail and full-mailbox prompts must take precedence over menu digits.
+      if(isVoicemailGreeting(text)||isPersonalVoicemailGreeting(text)){
+        this.setMode('paused');this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
+        await this.onVoicemail(text,{requireBeep:true});return;
+      }
+      const ivrDigit=detectIvrMenu(text);
+      if(ivrDigit&&this.ivrPresses<6&&(!this.history.some(m=>m.role==='user')||isIvrMenuText(text))){
+        this.ivrPresses++;
+        this.emit('transcript',{role:'caller',text,kind:'speech',durationMs});this.emit('status',{status:`IVR menu detected; pressing ${ivrDigit}`});await this.sendDtmf(ivrDigit);return;
+      }
+      if(isHoldPrompt(text)){
+        this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
+        this.emit('status',{status:'Hold/transfer announcement detected; waiting for live representative'});
+        return;
+      }
+      this.followups=0;this.resetCallerSilence();this.history.push({role:'user',content:text});this.emit('transcript',{role:'caller',text,kind:'speech',durationMs});this.emit('status',{status:'Thinking'});
+      const thinkCadenceDelay = (this.thinkDelayMs && this.thinkDelayMs <= 50)
+        ? this.thinkDelayMs
+        : Math.round((this.thinkDelayMs || 400) + (Math.random() * 120 - 60));
+      const cue=getRandomThinkingCue(this.lastThinkingCue);
+      this.lastThinkingCue=cue.text;
+      const cueRate=Math.round((this.profile?.rate||148)*(cue.rateScale||0.84));
+      cueTimer=setTimeout(()=>{
+        if(this.epoch===epoch&&!controller.signal.aborted&&this.mode==='ai')cuePromise=this.speak(cue.text,epoch,controller.signal,{remember:false,interim:true,ttsText:cue.speech,rate:cueRate}).catch(e=>{if(e.name!=='AbortError'&&!controller.signal.aborted)this.onError(e);});
+      },thinkCadenceDelay);
+      const answer=await this.llm(this.history,{signal:controller.signal,profile:this.profile,onFallback:e=>{this.emit('status',{status:'Using a scripted clarification; Apple could not answer this turn'});this.onError(e);}});
+      clearTimeout(cueTimer);
+      if(this.epoch!==epoch||this.mode!=='ai')return;
+      // Synthesize the answer while any thinking cue is still playing, and keep
+      // stalling with fresh cues if generation runs long: after a cue ends the
+      // caller hears the answer (or another cue), never dead air.
+      let answerAudio=null,answerErr=null,answerReady=false;
+      const answerAudioPromise=Promise.resolve().then(()=>this.tts(answer,{signal:controller.signal,voice:this.profile?.voice,rate:this.profile?.rate||148})).then(a=>{answerAudio=a;answerReady=true;},e=>{answerErr=e;answerReady=true;});
+      if(cuePromise){await cuePromise;await new Promise(r=>setTimeout(r,80));}
+      let stallAt=Date.now()+1400;
+      while(!answerReady){
+        await Promise.race([answerAudioPromise,new Promise(r=>setTimeout(r,200))]);
+        if(this.epoch!==epoch||this.mode!=='ai')return;
+        if(Date.now()>=stallAt){
+          const stallCue=getRandomThinkingCue(this.lastThinkingCue);this.lastThinkingCue=stallCue.text;
+          const stallRate=Math.round((this.profile?.rate||148)*(stallCue.rateScale||0.84));
+          await this.speak(stallCue.text,epoch,controller.signal,{remember:false,interim:true,ttsText:stallCue.speech,rate:stallRate}).catch(()=>{});
+          if(this.epoch!==epoch||this.mode!=='ai')return;
+          stallAt=Date.now()+2200;
+        }
+      }
+      if(answerErr)throw answerErr;
+      if(this.epoch!==epoch||this.mode!=='ai')return;
+      await this.speak(answer,epoch,controller.signal,{final:isGoodbye(answer)&&callerEnded(text)&&!isIvrMenuText(text),preparedAudio:answerAudio});
+    }catch(e){
+      if(e.name!=='AbortError'&&!controller.signal.aborted){
+        if(this.history.at(-1)?.role==='user')this.history.pop();
+        this.emit('status',{status:'This turn failed; AI is listening for the next turn'});this.onError(e);
+      }
+    }finally{
+      clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;if(this.controller===controller)this.controller=null;
+      if(this.pending)void this.drain();else if(!this.playing)this.armIdle();
+    }
+  }
+  async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false}={}) {
+    const rateToUse = rate || this.profile?.rate || 148;
+    let audio=preparedAudio||await this.tts(ttsText||text,{signal,voice:this.profile?.voice,rate:rateToUse});
+    if(this.closed||signal?.aborted||epoch!==this.epoch||(this.mode!=='ai'&&!(allowPaused&&this.mode==='paused'))||!canPlay())return false;
+    this.cancelIdle();this.pauseCallerSilence();
+    if(interim)audio=encodeMuLaw(decodeMuLaw(audio).map(v=>v*.6));
+    if(remember)this.history.push({role:'assistant',content:text});this.history=this.history.slice(-12);
+    const durationMs=Math.round(audio.length/8);
+    this.emit('transcript',{role:'ai',text,interim,durationMs});
+    this.emit('transcript_start',{role:'ai',text,interim,durationMs});
+    this.playing=true;this.finishing=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
+    this.emit('status',{status:interim?'Thinking':'Speaking'});
+    // A mark confirms carrier playback; it does not prove that a person heard it.
+    this.mark=`speech-${epoch}-${++this.serial}`;
+    for(let i=0;i<audio.length;i+=1600){
+      if(epoch!==this.epoch||this.closed||signal?.aborted)return;
+      const chunk=audio.subarray(i,i+1600),payload=chunk.toString('base64');
+      this.send({event:'media',media:{payload}});this.emit('audio',{track:'ai',payload});
+    }
+    this.send({event:'mark',mark:{name:this.mark}});
+    clearTimeout(this.playbackTimer);
+    const mark=this.mark;
+    this.playbackTimer=setTimeout(()=>{
+      if(this.mark!==mark||this.closed)return;
+      this.emit('status',{status:'Carrier playback acknowledgment missing'});
+      this.onError(new Error('Carrier did not acknowledge speech playback'));
+      if(final){this.mark=null;this.mode='paused';void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);}
+      else{this.interrupt();this.detector.reset();this.armIdle();}
+    },Math.ceil(audio.length/8)+15000);
+    this.playbackTimer.unref?.();
+    return true;
+  }
+  markPlayed(name) {
+    if(!this.mark||name!==this.mark||this.closed)return;
+    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.detector.reset();
+    this.emit('transcript_end',{role:'ai'});
+    this.emit('playback',{status:'completed'});
+    if(this.finishing){
+      this.mode='paused';this.pending=null;this.emit('status',{status:'Message finished; ending call'});
+      void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
+    }else{
+      this.emit('status',{status:this.busy?'Thinking':'Listening'});
+      if(this.pending)void this.drain();else this.armIdle();
+    }
+  }
+  operatorAudio(bytes) { if(this.mode==='human'&&!this.closed){this.send({event:'media',media:{payload:bytes.toString('base64')}});this.emit('audio',{track:'operator',payload:bytes.toString('base64')});} }
+  close() {
+    if(this.closed)return;
+    this.closed=true;clearTimeout(this.greetingTimer);this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);
+    // A finished utterance may still have a short browser playout tail. Only
+    // cancel active speech/generation, and never clear twice on socket closure.
+    if(this.playing||this.busy)this.interrupt();else{this.epoch++;this.controller?.abort();}
+    this.pending=null;this.history=[];this.detector.reset();
+  }
+}
