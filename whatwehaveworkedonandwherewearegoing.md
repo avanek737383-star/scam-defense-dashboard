@@ -76,8 +76,8 @@ During live self-test calls to Google Voice, TextNow, and personal lines, severa
 - **Successful Live Phone Test with Arthur:** Placed a live test call to the operator's personal line (`[REDACTED-PHONE]`). Verified greeting delivery, conversational turn-taking, and the 1-second interruptible `"Hmm."` thinking cue.
 - **Transcript:** Arthur successfully engaged with the simulated Microsoft support persona over multiple turns, asking clarifying questions ("What makes you think there is a problem?", "Where are you seeing the flashing?", "What corner are you referring to?").
 - **Automatic Call Logging & Recording:** Implemented persistent call logs and dual-channel Twilio recording. Saved to `data/calls/` as JSON summaries with turn timestamps and role labels.
-- **Inbound Call Handling:** Supported inbound calls to the Twilio number (`+18483565053`). Arthur automatically answers incoming callbacks from scammers with live monitoring and operator controls.
-- **Voicemail Callback Messages:** When a carrier voicemail is detected, Arthur speaks a realistic callback message leaving reference number `737113` and our Twilio number `848-356-5053`, then hangs up to bait callbacks.
+- **Inbound Call Handling:** Supported inbound calls to the Twilio number (`[REDACTED-PHONE]`). Arthur automatically answers incoming callbacks from scammers with live monitoring and operator controls.
+- **Voicemail Callback Messages:** When a carrier voicemail is detected, Arthur speaks a realistic callback message leaving reference number `737113` and our Twilio number `[REDACTED-PHONE]`, then hangs up to bait callbacks.
 - **Big Touch Keypad for Phone Entry:** Added an on-screen touch dialpad (1-9, 0, +, ⌫) for easy finger-tapping on mobile, with an empty default input.
 - **Auto-Listen & Dial Ringback Audio:** Clicking "Call" now automatically engages live listening and plays an authentic telephone ringback tone (440Hz + 480Hz) while the remote party is ringing.
 - **IVR Menu Bypass & Keypad:** Added automatic DTMF tone generation for phone menus (e.g. "press 1") and an interactive 12-key on-screen keypad.

@@ -18,7 +18,7 @@ Latest real local model tests: the bank-account request was refused by Apple and
 
 ## Needed before the telephone test
 
-Enter the Twilio Account SID and auth token under Twilio connection settings. The outbound caller number is already set to +18483565053. The supplied Google Voice self-test destination is [REDACTED-PHONE]. Credentials should be entered locally, not into chat.
+Enter the Twilio Account SID and auth token under Twilio connection settings. The outbound caller number is already set to [REDACTED-PHONE]. The supplied Google Voice self-test destination is [REDACTED-PHONE]. Credentials should be entered locally, not into chat.
 
 For incoming calls, update Twilio's Voice webhook (POST) to `https://the-macsimal-computing-experience.taile72a68.ts.net/twilio/voice/incoming`. Outgoing callback URLs are assigned per call by the dashboard.
 

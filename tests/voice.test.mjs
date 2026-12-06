@@ -51,9 +51,9 @@ test('AI playback is protected against echo and early transients, but allows rea
 test('normalizePhoneNumber robustly handles periods, trailing punctuation, and unicode formatting', () => {
   assert.equal(normalizePhoneNumber('983.220.2438.'), '+19832202438');
   assert.equal(normalizePhoneNumber('983.220.2438'), '+19832202438');
-  assert.equal(normalizePhoneNumber('\u202A(877) 682-7985\u202C.'), '+18776827985');
-  assert.equal(normalizePhoneNumber('18776827985'), '+18776827985');
-  assert.equal(normalizePhoneNumber('+1 (719) 231-0989'), '+17192310989');
+  assert.equal(normalizePhoneNumber('\u202A(877) 555-0101\u202C.'), '+18775550101');
+  assert.equal(normalizePhoneNumber('18775550101'), '+18775550101');
+  assert.equal(normalizePhoneNumber('+1 (719) 555-0107'), '+17195550107');
 });
 
 test('reply rejects customer service persona slipping and stays in recipient victim role', async () => {

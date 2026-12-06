@@ -245,8 +245,8 @@ test('phone display groups North American numbers and corrects matching ASR grou
   assert.ok(html.indexOf('src="/phone-format.js"') < html.indexOf('src="/app.js"'), 'Phone formatter must load before the dashboard app');
   await import('../public/phone-format.js');
   const phoneFormat=globalThis.ScamPhoneFormat;
-  assert.equal(phoneFormat.display('+18436934018'), '+1-843-693-4018');
+  assert.equal(phoneFormat.display('+18435550106'), '+1-843-555-0106');
   assert.equal(phoneFormat.display('+442079460123'), '+442079460123');
-  assert.equal(phoneFormat.matchTranscriptNumbers('Please leave your message for 843-69-34018.', '+18436934018'), 'Please leave your message for +1-843-693-4018.');
-  assert.equal(phoneFormat.matchTranscriptNumbers('Please call 555-010-0099.', '+18436934018'), 'Please call 555-010-0099.');
+  assert.equal(phoneFormat.matchTranscriptNumbers('Please leave your message for 843-55-50106.', '+18435550106'), 'Please leave your message for +1-843-555-0106.');
+  assert.equal(phoneFormat.matchTranscriptNumbers('Please call 555-010-0099.', '+18435550106'), 'Please call 555-010-0099.');
 });

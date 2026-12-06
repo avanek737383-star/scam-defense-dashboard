@@ -8,12 +8,12 @@ test('extractPhoneCandidates finds and normalizes US and toll-free numbers while
   const lines = [
     'r/scamnumbers',
     'McAfee Geek Squad Renewal Scam',
-    'Call (888) 412-9077 or[REDACTED-PHONE] for help',
+    'Call (888) 555-0102 or[REDACTED-PHONE] for help',
     'Alt: 800.555.0199'
   ];
   const candidates = extractPhoneCandidates(lines);
   assert.equal(candidates.length, 2);
-  assert.equal(candidates[0].phone, '+18884129077');
+  assert.equal(candidates[0].phone, '+18885550102');
   assert.equal(candidates[1].phone, '+18005550199');
   assert.equal(candidates.some(c => c.phone === '[REDACTED-PHONE]'), false);
 });
@@ -25,7 +25,7 @@ test('extractCaseFromOcr detects Reddit source and synthesizes description from 
       '5G',
       'r/scamnumbers',
       'u/scamhunter • 2h',
-      'Norton Antivirus Fake Renewal +1 (877) 682-7985',
+      'Norton Antivirus Fake Renewal +1 (877) 555-0101',
       'Join',
       'Share',
       'Add a comment'
@@ -36,7 +36,7 @@ test('extractCaseFromOcr detects Reddit source and synthesizes description from 
   });
   assert.equal(extracted.fromReddit, true);
   assert.equal(extracted.source, 'reddit');
-  assert.equal(extracted.phone, '+18776827985');
+  assert.equal(extracted.phone, '+18775550101');
   assert.equal(extracted.label, 'Norton Antivirus Fake Renewal');
   assert.equal(extracted.generatedDescription, true);
   assert.ok(extracted.reason.includes('Norton Antivirus'));
@@ -46,7 +46,7 @@ test('extractCaseFromOcr uses background AI description when available and strip
   const ocrResult = {
     lines: [
       'r/scamnumbers',
-      'IRS Tax Warrant Scam 855-321-4490',
+      'IRS Tax Warrant Scam 855-555-0103',
       'https://reddit.com/r/scamnumbers/123'
     ]
   };
@@ -58,7 +58,7 @@ test('extractCaseFromOcr uses background AI description when available and strip
       })
     })
   });
-  assert.equal(extracted.phone, '+18553214490');
+  assert.equal(extracted.phone, '+18555550103');
   assert.equal(extracted.label, 'IRS Tax Warrant Scam');
   assert.equal(extracted.reason, 'Caller claims there is an IRS tax warrant and demands immediate payment.');
   assert.equal(extracted.generatedDescription, true);
@@ -68,7 +68,7 @@ test('extractTitleAndBody keeps description when present in screenshot', () => {
   const { title, body } = extractTitleAndBody([
     'r/scamnumbers',
     'u/testuser • 15m',
-    'PayPal Invoice Scam 888-222-3344',
+    'PayPal Invoice Scam 888-555-0104',
     'They say I was billed $650 for Bitcoin on PayPal and tell me to call this number.',
     'Share'
   ]);
@@ -164,7 +164,7 @@ img.save(${JSON.stringify(imgPath)})
 
 test('extractTitleAndBody strips merged Reddit header furniture and branding', () => {
   const { title, body } = extractTitleAndBody([
-    'u/WISDOM1942 \u00b7 10m \u00b7 i.r.d.it \u00b7 Certified Epic Top 1% Poster Property purchase losers STILL cold calling seniors about (877) 689-0132 medical alert devices',
+    'u/WISDOM1942 \u00b7 10m \u00b7 i.r.d.it \u00b7 Certified Epic Top 1% Poster Property purchase losers STILL cold calling seniors about (877) 555-0105 medical alert devices',
     'They said a doorbell camera was shipped and I owe a fee',
     'AutoModerator \u00b7 pinned comment',
     '87 comments'
