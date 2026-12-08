@@ -6,7 +6,7 @@ export class VoiceSession {
     this.detector=new EndpointDetector({silenceMs});
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
-    this.lastThinkingCue='';this.beepHeardMs=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
+    this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
     this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
     this.everVoiced=false;this.firstVoiceAt=0;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.armSilenceFallback();
@@ -106,7 +106,7 @@ export class VoiceSession {
     const controller=new AbortController();this.controller=controller;this.busy=true;this.greetingPreparing=true;this.pauseCallerSilence();
     try { await this.speak(text,this.epoch,controller.signal,{greeting:true}); }
     catch(e) { if(e.name!=='AbortError')this.onError(e); }
-    finally { this.greetingPreparing=false;this.busy=false;if(this.controller===controller)this.controller=null;if(this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
+    finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
   }
   async speakDirect(text) {
     clearTimeout(this.greetingTimer);
@@ -124,7 +124,7 @@ export class VoiceSession {
     } catch(e) {
       if(e.name!=='AbortError')this.onError(e);
     } finally {
-      this.busy=false;
+      this.busy=false;this.maybeFireBeepVoicemail();
       if(this.controller===controller)this.controller=null;
       if(this.pending)void this.drain();
       else if(!this.playing)this.armIdle();
@@ -137,6 +137,14 @@ export class VoiceSession {
     // the on-screen [Tone: n] line is proof of transmission, not intent.
     this.emit('transcript',{role:'ai',text:`[Tone: ${digit}]`});
     await new Promise(r=>setTimeout(r,400));
+  }
+  // Fire the latched beep the moment the session is free to act on it.
+  maybeFireBeepVoicemail(){
+    if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.mode!=='ai'||this.finishing||this.closed)return;
+    this.beepVoicemailFired=true;this.beepLatched=false;this.setMode('paused');
+    this.emit('transcript',{role:'caller',kind:'voicemail',text:'A voicemail beep was heard after the prompt; leaving the message after the beep.'});
+    this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
+    void Promise.resolve().then(()=>this.onVoicemail('Voicemail beep detected',{requireBeep:true})).catch(this.onError);
   }
   receive(bytes) {
     if(this.closed)return;
@@ -156,13 +164,16 @@ export class VoiceSession {
     // greeting text was never classified as voicemail (menus often are not),
     // the beep itself arms the voicemail flow. Opening phase only: once a real
     // conversation has happened, a beep-like tone must not hijack the call.
-    if(beepTone)this.beepHeardMs+=bytes.length/8;else this.beepHeardMs=0;
-    if(beepTone&&this.beepHeardMs>=160&&!this.beepVoicemailFired&&!this.conversed&&!this.playing&&!this.busy&&this.mode==='ai'&&!this.finishing){
-      this.beepVoicemailFired=true;this.setMode('paused');
-      this.emit('transcript',{role:'caller',kind:'voicemail',text:'A voicemail beep was heard after the prompt; leaving the message after the beep.'});
-      this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
-      void Promise.resolve().then(()=>this.onVoicemail('Voicemail beep detected',{requireBeep:true})).catch(this.onError);
-    }
+    if(beepTone){this.beepHeardMs+=bytes.length/8;this.lastBeepAt=Date.now();if(this.beepHeardMs>=160)this.beepLatched=true;}
+    else if(Date.now()-this.lastBeepAt>300)this.beepHeardMs=0;
+    // A beep that lands while recognition or playback has the session busy
+    // must not be lost: it latches here and fires the moment the session
+    // frees up, while the mailbox is still recording. (Dec 8, 2026: the
+    // carrier greeting's transcription was still in flight when the beep
+    // played; the old check required a free session on a beep frame
+    // itself, so the beep passed, the accumulator reset, and Florence
+    // never spoke.)
+    this.maybeFireBeepVoicemail();
     if(telephonyTone&&!this.playing){
       this.telephonyToneMs+=bytes.length/8;
       if(!this.telephonyToneTimedOut&&this.telephonyToneHangupMs>0&&this.telephonyToneMs>=this.telephonyToneHangupMs){
@@ -329,7 +340,7 @@ export class VoiceSession {
         this.emit('status',{status:'This turn failed; AI is listening for the next turn'});this.onError(e);
       }
     }finally{
-      clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;if(this.controller===controller)this.controller=null;
+      clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;
       if(this.pending)void this.drain();else if(!this.playing)this.armIdle();
     }
   }
@@ -367,7 +378,7 @@ export class VoiceSession {
   }
   markPlayed(name) {
     if(!this.mark||name!==this.mark||this.closed)return;
-    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.detector.reset();
+    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;this.detector.reset();
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){
