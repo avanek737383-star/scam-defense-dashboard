@@ -1,6 +1,7 @@
 const $=s=>document.querySelector(s),esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let active=null,ws=null,audioContext=null,listening=true,playTimes={},nodes=new Set(),trialRecorder=null,trialStream=null,trialUrl=null,ringbackTimer=null,wakeLock=null,reconnectTimer=null;
 let currentWagonIndex=0,savedCases=[],twilioConfigured=false,systemStopped=false,calling=false,wagonSignature="",lastRemovedCase=null,editingCaseId=null,scrollIntent=0,restoredLastCall=false,lastCallSnapshot=null;
+let testSoundPlaying=false;
 let audioEnabled=false,monitorGain=null,monitorAnalyser=null,audioResumePromise=null,lastAudioAt=0,lastScheduledAt=0,lastMonitorMessageAt=0,personaName="Arthur";
 const caseRepeatCounts=new Map(),caseDirectVm=new Map(),settingsSyncTimers=new Map(),settingsSyncSeq=new Map();
 try{
@@ -284,7 +285,7 @@ function renderWagon(){
         <div class="wagon-config-row">
           <div class="call-stepper" title="Number of calls to place (1–40)">
             <button type="button" class="step-btn step-dec" data-id="${c.id}">-</button>
-            <input type="text" inputmode="numeric" pattern="[0-9]*" class="step-count step-count-input" data-id="${c.id}" value="${getRepeatCount(c.id)}" aria-label="Number of calls to place" ${mobile||clone?'readonly tabindex="-1"':''}>
+            <input type="text" inputmode="numeric" pattern="[0-9]*" class="step-count step-count-input" data-id="${c.id}" value="${getRepeatCount(c.id)}" aria-label="Number of calls to place" ${mobile||clone||window.matchMedia('(pointer: coarse)').matches?'readonly tabindex="-1"':''}>
             <button type="button" class="step-btn step-inc" data-id="${c.id}">+</button>
           </div>
           <button type="button" class="vm-mode-btn ${isDirectVm(c.id)?'active':''}" data-id="${c.id}" title="Toggle Direct Voicemail Mode">
@@ -912,7 +913,14 @@ function stopKeepAlive(){
 
 function updateAudioHealth(){
   const el=$('#audio-health');if(!el)return;
-  $('#enable-audio').textContent=audioEnabled?'Sound on':'Sound off';$('#enable-audio').setAttribute('aria-checked',String(audioEnabled));$('#test-sound').disabled=!audioEnabled;
+  $('#enable-audio').textContent=audioEnabled?'Sound on':'Sound off';$('#enable-audio').setAttribute('aria-checked',String(audioEnabled));
+  // Test sound availability (Andrew, Dec 8, 2026): locked while a test
+  // is playing (one-shot), and locked during a live call when Sound is
+  // ON (you are listening to the call). With Sound OFF it stays usable
+  // even mid-call -- the test plays through the analyser tap.
+  const tView=active?callViews.get(active):null;
+  const callLive=!!tView&&['in-progress','ringing','Connected'].includes(tView.callStatus||tView.status);
+  $('#test-sound').disabled=testSoundPlaying||(audioEnabled&&callLive);
   if(!audioEnabled){el.textContent='Sound off · transcription still works.';return;}
   if(!audioContext){el.textContent='Sound on · tap Test sound to allow playback.';return;}
   if(audioContext.state!=='running'){el.innerHTML='Sound paused by the browser · <span style="text-decoration:underline;cursor:pointer">tap Test sound</span>.';return;}
@@ -996,24 +1004,27 @@ async function loadSoundBuffer(url){
   const buf=await audioContext.decodeAudioData(await res.arrayBuffer());
   soundBuffers[url]=buf;return buf;
 }
-async function playSoundFile(url,volume){
+async function playSoundFile(url,volume,{onEnded=null,tapAnalyser=false}={}){
   if(!audioContext||audioContext.state!=='running')return false;
   try{
     const buf=await loadSoundBuffer(url);
     const src=audioContext.createBufferSource();src.buffer=buf;
     const g=audioContext.createGain();g.gain.value=volume;
-    src.connect(g);g.connect(monitorGain||audioContext.destination);
-    src.start();src.onended=()=>{try{src.disconnect();g.disconnect();}catch{}};
+    src.connect(g);g.connect(tapAnalyser&&monitorAnalyser?monitorAnalyser:(monitorGain||audioContext.destination));
+    src.start();src.onended=()=>{try{src.disconnect();g.disconnect();}catch{} if(onEnded)onEnded();};
     return true;
   }catch{return false;}
 }
-async function testLiveSound(){
-  if(!audioContext||!audioEnabled)return;
-  if(audioContext.state!=='running'){updateAudioHealth();return;}
+async function testLiveSound(onDone){
+  if(!audioContext){if(onDone)onDone();return;}
+  if(audioContext.state!=='running'){updateAudioHealth();if(onDone)onDone();return;}
   // The default test sound is the recorded effect in sounds/ (Andrew's
   // pick, Dec 8, 2026) at 60% volume; the synthesized tone below remains
-  // as the fallback if the file cannot be loaded or decoded.
-  if(await playSoundFile('/sounds/test-sound.mp3',0.6))return;
+  // as the fallback if the file cannot be loaded or decoded. It plays
+  // through the analyser tap, so it stays audible when Sound is off
+  // (monitor bus muted) -- Test sound must work with Sound off, even
+  // during a call (Andrew's rule, Dec 8, 2026).
+  if(await playSoundFile('/sounds/test-sound.mp3',0.6,{tapAnalyser:true,onEnded:onDone}))return;
   const t0=audioContext.currentTime+0.03;
   const master=audioContext.createGain();master.gain.value=0.8;
   const shaper=audioContext.createWaveShaper();const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}shaper.curve=curve;
@@ -1039,6 +1050,7 @@ async function testLiveSound(){
   o.start(t0);sub.start(t0);o.stop(t0+dur+0.05);sub.stop(t0+dur+0.05);
   setTimeout(()=>{try{o.disconnect();sub.disconnect();g.disconnect();}catch{}},(dur+0.4)*1000+1200);
   setTimeout(()=>{try{master.disconnect();shaper.disconnect();filter.disconnect();}catch{}},2600);
+  if(onDone)setTimeout(onDone,1600);
 }
 $('#enable-audio').onclick=()=>{
   audioEnabled=!audioEnabled;
@@ -1056,21 +1068,49 @@ $('#enable-audio').onclick=()=>{
   }
   updateAudioHealth();
 };
-$('#test-sound').onclick=()=>{void recoverMonitorAudio().then(async ready=>{
-  if(!ready)return;
-  await testLiveSound();
+async function testAudioReady(){
+  if(audioEnabled)return recoverMonitorAudio();
+  // Sound off: build/resume the graph just so the test can play through
+  // the analyser tap; the monitor bus itself stays muted (gain 0), so
+  // call audio remains off.
+  try{
+    if(!audioContext||audioContext.state==='closed'){
+      const Constructor=window.AudioContext||window.webkitAudioContext;
+      audioContext=new Constructor({latencyHint:'interactive'});
+      monitorGain=audioContext.createGain();monitorGain.gain.value=0;
+      monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
+      audioContext.onstatechange=()=>{updateAudioHealth();};
+    }
+    if(monitorGain)monitorGain.gain.value=0;
+    if(audioContext.state!=='running')await audioContext.resume();
+    return audioContext.state==='running';
+  }catch{return false;}
+}
+$('#test-sound').onclick=()=>{void (async()=>{
+  // One-shot (Andrew, Dec 8, 2026): a press locks the button until the
+  // sound has finished playing -- no spamming it, desktop or mobile.
+  if(testSoundPlaying)return;
+  const btn=$('#test-sound');
+  const ready=await testAudioReady();
+  if(!ready){updateAudioHealth();return;}
+  testSoundPlaying=true;btn.disabled=true;
+  const done=()=>{if(!testSoundPlaying)return;testSoundPlaying=false;updateAudioHealth();};
+  await testLiveSound(done);
   // Self-check: the test tone routes through monitorAnalyser, so a graph
   // wedged in the state where the context claims 'running' but nothing
   // is audible leaves the analyser flat. Detect that, rebuild the graph
   // once, and replay -- Test Sound becomes its own recovery, no server
   // restart needed. (Andrew's report, Dec 8, 2026.)
-  if(!monitorAnalyser)return;
-  await new Promise(r=>setTimeout(r,300));
-  if(!monitorAnalyser)return;
-  const buf=new Float32Array(monitorAnalyser.fftSize);monitorAnalyser.getFloatTimeDomainData(buf);
-  let peak=0;for(const v of buf)peak=Math.max(peak,Math.abs(v));
-  if(peak<0.005){const ok=await rebuildAudioGraph();if(ok)testLiveSound();}
-});};
+  if(monitorAnalyser){
+    await new Promise(r=>setTimeout(r,300));
+    if(monitorAnalyser){
+      const buf=new Float32Array(monitorAnalyser.fftSize);monitorAnalyser.getFloatTimeDomainData(buf);
+      let peak=0;for(const v of buf)peak=Math.max(peak,Math.abs(v));
+      if(peak<0.005){const ok=await rebuildAudioGraph();if(ok)await testLiveSound(done);}
+    }
+  }
+  setTimeout(done,6000);
+})();};
 
 
 let audioQueue={},queueTimers={};
