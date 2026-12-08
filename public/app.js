@@ -1265,8 +1265,14 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     if(slots.length<=1)return;
     const ax=Math.abs(e.deltaX),ay=Math.abs(e.deltaY);
     if(Math.max(ax,ay)<2)return;
-    // The carousel owns wheel gestures over it. Letting mixed-axis trackpad
-    // events scroll natively is what used to fling it several cards at once.
+    // Vertical-dominant gestures belong to the page: scrolling up and down
+    // over the cases scrolls the page, and must never slide the carousel
+    // sideways. Only a genuinely side-to-side gesture (deltaX dominant)
+    // is the carousel's to own. (Andrew's report, Dec 8, 2026.)
+    if(ay>ax)return;
+    // The carousel owns horizontal wheel gestures over it. Letting
+    // mixed-axis trackpad events scroll natively is what used to fling
+    // it several cards at once.
     e.preventDefault();
     const now=performance.now();
     // Hard cooldown after a step: momentum events are dropped wholesale for
@@ -1275,7 +1281,7 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     // interval turned one swipe into many steps, and a never-quiet gesture
     // read as a permanent scroll lock.)
     if(now<wheelCooldownUntil)return;
-    const d=ax>=ay?e.deltaX:e.deltaY,dir=Math.sign(d);
+    const d=e.deltaX,dir=Math.sign(d);
     if(!dir)return;
     if(wheelDir&&dir!==wheelDir)wheelAccum=0;
     wheelDir=dir;wheelAccum+=d;
