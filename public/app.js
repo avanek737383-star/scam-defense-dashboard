@@ -843,6 +843,7 @@ function connect(){
     }
     if(d.type==='ended'){
       endedCallIds.add(callId);
+      clearAudio();
       stopRingback();
       if(audioEnabled)void hangupTone();
       const text=d.reason||(d.status==='completed'?'Call completed.':'Call ended: '+(d.status||'completed'));
@@ -1035,7 +1036,21 @@ $('#enable-audio').onclick=()=>{
   }
   updateAudioHealth();
 };
-$('#test-sound').onclick=()=>{void recoverMonitorAudio().then(ready=>{if(ready)testLiveSound();});};
+$('#test-sound').onclick=()=>{void recoverMonitorAudio().then(async ready=>{
+  if(!ready)return;
+  testLiveSound();
+  // Self-check: the test tone routes through monitorAnalyser, so a graph
+  // wedged in the state where the context claims 'running' but nothing
+  // is audible leaves the analyser flat. Detect that, rebuild the graph
+  // once, and replay -- Test Sound becomes its own recovery, no server
+  // restart needed. (Andrew's report, Dec 8, 2026.)
+  if(!monitorAnalyser)return;
+  await new Promise(r=>setTimeout(r,300));
+  if(!monitorAnalyser)return;
+  const buf=new Float32Array(monitorAnalyser.fftSize);monitorAnalyser.getFloatTimeDomainData(buf);
+  let peak=0;for(const v of buf)peak=Math.max(peak,Math.abs(v));
+  if(peak<0.005){const ok=await rebuildAudioGraph();if(ok)testLiveSound();}
+});};
 
 
 let audioQueue={},queueTimers={};
@@ -1658,6 +1673,10 @@ $('#stop').onclick=()=>action(async()=>{
   repeatQueue.remaining=0;
   activeDuoPartnerId=null;
   const hadCall=!!active;
+  // Flush every scheduled monitor buffer NOW: without this, up to a
+  // couple of seconds of already-scheduled call audio keeps playing
+  // after the hangup lands. (Andrew's report, Dec 8, 2026.)
+  clearAudio();
   void audioReady({gesture:true});
   const d=await api('/api/hangup',{method:'POST'});
   if(d.ok&&hadCall&&audioEnabled)void hangupTone();
