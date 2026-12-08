@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="limeGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#dcfb76" />
+      <stop offset="100%" stop-color="#b4f346" />
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#181b1e" />
+      <stop offset="100%" stop-color="#0e1012" />
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="12" flood-color="#c9f26d" flood-opacity="0.45" />
+    </filter>
+  </defs>
+
+  <!-- Container with subtle border -->
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)" />
+  <rect width="502" height="502" x="5" y="5" rx="111" fill="none" stroke="#2b3136" stroke-width="6" />
+
+  <!-- Shield Base: Solid high-tech shield -->
+  <path d="M256 70 C364 70 420 94 420 200 C420 326 322 408 256 442 C190 408 92 326 92 200 C92 94 148 70 256 70 Z"
+        fill="#14171a" stroke="url(#limeGlow)" stroke-width="20" stroke-linejoin="round" filter="url(#glow)" />
+
+  <!-- Inside the shield: Centered bold Phone handset + Radar Intercept waves -->
+  <!-- Handset centered around x=225, y=256 -->
+  <g transform="translate(150, 150) scale(7.8)" fill="url(#limeGlow)">
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+  </g>
+
+  <!-- Audio / Intercept Defense Waves radiating from handset -->
+  <g stroke="url(#limeGlow)" stroke-linecap="round" fill="none">
+    <path d="M316 200 C336 218 348 242 348 268 C348 294 336 318 316 336" stroke-width="16" opacity="0.95" />
+    <path d="M348 168 C378 198 394 231 394 268 C394 305 378 338 348 368" stroke-width="16" opacity="0.6" />
+  </g>
+</svg>

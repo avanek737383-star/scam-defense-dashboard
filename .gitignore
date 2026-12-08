@@ -1,0 +1,10 @@
+node_modules/
+tts-venv/
+data/
+backups/
+*.bak-*
+Login details.txt
+.env
+ocr_helper
+.DS_Store
+__pycache__/

@@ -1,0 +1,1 @@
+/Users/avanek/Documents/Scam-Defense-Dashboard/STOP-DASHBOARD.command
