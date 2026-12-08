@@ -123,7 +123,12 @@ echo 'Starting the dashboard does not place a call.'
 if [[ -x "${PROJECT_DIR}/scripts/sync-portfolio-stats.sh" ]]; then
   "${PROJECT_DIR}/scripts/sync-portfolio-stats.sh" &
 fi
-open_in_safari_tab "http://127.0.0.1:8787/"
+TS_HOST=$("$TAILSCALE" status --json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null)
+PAGE_URL="http://127.0.0.1:8787/"
+if [[ -n "$TS_HOST" ]]; then
+  PAGE_URL="https://$TS_HOST:10000/"
+fi
+open_in_safari_tab "$PAGE_URL"
 # "reo" keystroke watcher (replaces the bare wait): type r-e-o — any case,
 # no Enter — in this tab to re-open the dashboard tab. The server keeps
 # running. Ctrl+C, stdin EOF, or the server exiting still shut everything
@@ -138,7 +143,7 @@ while kill -0 "$server_pid" 2>/dev/null; do
   if read -k 1 reo_ch; then
     reo_cand="${reo_p2}${reo_p1}${reo_ch}"
     if [[ "$reo_cand" == [rR][eE][oO] ]]; then
-      open_in_safari_tab "http://127.0.0.1:8787/"
+      open_in_safari_tab "$PAGE_URL"
       reo_p1=''
       reo_p2=''
     else
