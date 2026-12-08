@@ -1,46 +1,9 @@
-import {isCarrierFragment} from './audio.mjs';
-
-// A post-call note is a record of what the PERSON on the other end said.
-// Machine turns (carrier voicemail greetings, call screening, unclear audio)
-// are not caller statements and must never be summarized into a case file.
-export function hasSubstantiveCallerSpeech(transcript){
-  return (transcript||[]).some(turn=>turn&&turn.role==='caller'&&!['voicemail','screening','unclear'].includes(turn.kind)&&!isCarrierFragment(turn.text));
-}
-
-export async function appendPostCallNote({callSummary,cases,trash,summarize,persist,findCaseById}) {
-  if(!callSummary.caseId||!hasSubstantiveCallerSpeech(callSummary.transcript))return null;
-  const findCase=()=>findCaseById?findCaseById(callSummary.caseId):[...cases,...trash].find(item=>item.id===callSummary.caseId);
-  const initial=findCase();if(!initial)return null;
-  const text=await summarize({label:initial.label,reason:initial.reason,transcript:callSummary.transcript});
-  if(!text)return null;
-  const item=findCase();if(!item)return null;
-  item.callNotes??=[];
-  if(item.callNotes.some(note=>note.callId===callSummary.id))return null;
-  item.callNotes.unshift({callId:callSummary.id,createdAt:callSummary.endedAt,text:String(text).slice(0,1000)});
-  await persist();
-  return item;
-}
-
-// Serialize each case's read/merge/write cycle, including simultaneous duo calls.
-const memoryUpdates=new WeakMap();
-export function updateCaseMemory({item,isPresent=()=>true,merge,persist}) {
-  const previous=memoryUpdates.get(item)||Promise.resolve();
-  const pending=previous.catch(()=>{}).then(async()=>{
-    while(isPresent()){
-      const covered=new Set(item.masterSummary?.callIds||[]);
-      const notes=(item.callNotes||[]).filter(n=>n?.callId&&n.text&&!covered.has(n.callId))
-        .slice().sort((a,b)=>(Date.parse(a.createdAt)||0)-(Date.parse(b.createdAt)||0)).slice(0,5);
-      if(!notes.length)return;
-      const text=await merge({label:item.label,reason:item.reason,master:item.masterSummary?.text||'',notes});
-      if(!text)throw new Error('Empty case memory update');
-      if(!isPresent())return;
-      item.masterSummary={text:String(text).slice(0,2400),updatedAt:new Date().toISOString(),callIds:[...covered,...notes.map(n=>n.callId)]};
-      await persist();
-    }
-  });
-  memoryUpdates.set(item,pending);
-  return pending.finally(()=>{if(memoryUpdates.get(item)===pending)memoryUpdates.delete(item);});
-}
+// Case-record helpers that act on stored call outcomes: permanent purge
+// (mailbox-full automation) and observed-pitch flagging. Post-call summary
+// notes and case memory were removed on Dec 8, 2026: nothing in the product
+// read them (their only display surface was removed from the case cards),
+// and the per-call local-model jobs they spawned failed on the model's
+// safety guardrails and stalled dashboard shutdown.
 
 // Permanently remove a case from the case log, wherever it currently sits.
 // Used by the mailbox-full automation: that outcome skips the Recycle Bin

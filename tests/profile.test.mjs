@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createCallProfile,contextError,availableVoiceProfiles,extractQuotedMessages,parseQuotedMessages} from '../call-profile.mjs';
-import {reply,summarizePostCall,mergeCaseMemory,personaPrompt,isPersonalVoicemailGreeting} from '../audio.mjs';
+import {reply,personaPrompt,isPersonalVoicemailGreeting} from '../audio.mjs';
 import {VoiceSession} from '../voice-session.mjs';
 import {PacedMonitorAudio} from '../monitor-audio.mjs';
 const item={label:'PCH case',reason:'A PCH notice says I won a prize. Ask how to claim it and why there is a fee.'};
@@ -119,51 +119,6 @@ test('mid-call greetings, supervisor transfers, computer pivots, and repeated re
   {role:'user',content:'Hold on for my senior supervisor.'}
  ],{profile:billingProfile,request:async()=>{throw new Error('offline');}});
  assert.match(supervisorFallback,/hold|supervisor|line/i);
-});
-test('master memory updates send only the old master and new summaries to the local model',async()=>{
- let payload;
- const result=await mergeCaseMemory({label:'Test',reason:'Original context',master:'Old claim',notes:[{createdAt:'2026-11-29',text:'Conflicting new claim'}]},{request:async(_url,options)=>{
-  payload=JSON.parse(options.body);return {ok:true,json:async()=>({choices:[{message:{content:'Both claims remain unresolved.'}}]})};
- }});
- assert.equal(result,'Both claims remain unresolved.');
- assert.match(payload.messages[0].content,/must not silently overwrite/);
- assert.match(payload.messages[1].content,/Old claim/);
- assert.match(payload.messages[1].content,/Conflicting new claim/);
- const prev=process.env.APPLE_FM_BASE_URL;process.env.APPLE_FM_BASE_URL='https://example.invalid/v1';
- try{await assert.rejects(mergeCaseMemory({notes:[]}),/local model endpoint/);}
- finally{if(prev===undefined)delete process.env.APPLE_FM_BASE_URL;else process.env.APPLE_FM_BASE_URL=prev;}
-});
-test('post-call summary contains caller statements only and is factual',async()=>{
- let payload;
- const note=await summarizePostCall({
-  label:'Test case',
-  reason:'A test message to verify local post-call summaries.',
-  transcript:[{role:'ai',text:'AI private dialogue'},{role:'caller',text:'The caller requested a gift card.'}]
- },{
-  request:async(_url,options)=>{
-   payload=JSON.parse(options.body);
-   return {ok:true,json:async()=>({choices:[{message:{content:'Claims: Caller requested a gift card.'}}]})};
-  }
- });
- assert.equal(note,'Claims: Caller requested a gift card.');
- assert.match(payload.messages[0].content,/Do not write dialogue, suggested replies, tactics, or next steps/);
- assert.match(payload.messages[1].content,/The caller requested a gift card/);
- assert.doesNotMatch(payload.messages[1].content,/AI private dialogue/);
-});
-test('post-call summaries refuse non-local model endpoints',async()=>{
- const previous=process.env.APPLE_FM_BASE_URL;
- let requested=false;
- process.env.APPLE_FM_BASE_URL='https://example.invalid/v1';
- try{
-  await assert.rejects(
-   summarizePostCall({label:'Test',reason:'Test',transcript:[{role:'caller',text:'Caller statement.'}]},{request:async()=>{requested=true;}}),
-   /require a local model endpoint/
-  );
- }finally{
-  if(previous===undefined)delete process.env.APPLE_FM_BASE_URL;
-  else process.env.APPLE_FM_BASE_URL=previous;
- }
- assert.equal(requested,false);
 });
 test('property cases use a property-specific opening and question',()=>{
  const property=createCallProfile({label:'Property scam',reason:'A suspicious rental property listing.'},{random:()=>0});

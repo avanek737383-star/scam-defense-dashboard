@@ -824,7 +824,7 @@ function connect(){
       // suppressed to prevent glitchy flashing
     }
     if(d.type==='state_updated'){
-      if(d.message)message(d.message);
+      if(d.message){message(d.message);if(/mailbox|purged|permanently deleted/i.test(d.message)){const cs=$('#call-status');if(cs)cs.textContent=d.message;}}
       void refresh();
     }
     if(d.type==='queue'){
@@ -853,6 +853,7 @@ function connect(){
         if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
         repeatQueue.remaining=0;
         message('🎯 TARGET MAILBOX FILLED! Voicemail is completely full — auto-calling stopped.');
+        {const cs=$('#call-status');if(cs)cs.textContent='🎯 Target mailbox filled — case deleted, queue stopped.';}
       }else{
         message(text,isDrop||d.status==='busy');
       }

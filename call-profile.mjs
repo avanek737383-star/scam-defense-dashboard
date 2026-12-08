@@ -161,7 +161,7 @@ export function createCallProfile(item,{voices=VOICE_PROFILES,previous,random=Ma
   const rateJitter=Math.floor(random()*25)-12;
   const rate=Math.max(130,Math.min(175,(character.rate||150)+rateJitter));
   const profile={...character,rate,kind,funnel:topic.funnel,purpose:topic.purpose,question:topic.question,context:String(item.reason).trim(),quotedMessages:extractQuotedMessages(item.reason),label:item.label||'Case',greeting,openingIndex:topic.openers.indexOf(greeting)};
-  // Post-call summaries and case memory stay local-only and are never fed into live calls.
+  // Stored case history is never fed into live calls.
   profile.address=character.address||'418 Elmwood Street, Plainfield, NJ 07060';
   profile.callbackMessage=getCallbackMessage(profile);
   profile.voicemailMessage=`Hello, this is ${profile.name} at ${profile.address} calling back about ${profile.purpose}. Please call me back at 313-555-0100. Thank you.`;
