@@ -31,7 +31,7 @@ test('sanitizeContext strips scam/scammers/fraud/beggar/jamaican and Reddit meta
   assert.equal(sanitizeContext('Property purchase scammers'), 'Property purchase');
   assert.equal(
     sanitizeContext('pch Jamaican beggar fake giveaway t-mobile agent George williams'),
-    'pch giveaway t-mobile agent George williams'
+    'pch giveaway agent George williams'
   );
   assert.equal(
     sanitizeContext('“James Nelson” fake pch t-mobile with iPhone don’t leave more than a message or two if the iPhone message'),

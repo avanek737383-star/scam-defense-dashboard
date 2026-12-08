@@ -1,4 +1,4 @@
-import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText } from './audio.mjs';
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits } from './audio.mjs';
 
 export class VoiceSession {
   constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=12000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
@@ -204,10 +204,10 @@ export class VoiceSession {
       const framesNeeded=this.playKind==='greeting'?5:(this.playInterim?12:22);
       this.playBargeFrames=elapsed>graceMs&&voiced&&isVoiceEnergy?this.playBargeFrames+bytes.length/160:Math.max(0,this.playBargeFrames-1);
       if(this.playBargeFrames<framesNeeded)return;
-      this.interrupt();this.detector.reset();
+      this.interrupt();if(this.conversed)this.detector.reset();
     }else if(this.busy){
       this.frames=voiced&&energy>=1350?this.frames+bytes.length/160:Math.max(0,this.frames-1);
-      if((this.greetingPreparing&&voiced)||this.frames>=6)this.interrupt();
+      if((this.greetingPreparing&&voiced)||(this.frames>=6&&!(this.transcribing&&!this.conversed)))this.interrupt();
     }else this.frames=0;
     if(tone)return;
     const {utterance}=this.detector.feed(bytes);
@@ -235,7 +235,13 @@ export class VoiceSession {
       for(let off=0;off+160<=input.length;off+=160){totalFrames++;const frame=input.subarray(off,off+160);if(detectTelephonyTone(frame)||detectBeep(frame))toneFrames++;}
       if(totalFrames>=10&&toneFrames/totalFrames>0.6){this.emit('status',{status:'Ignored telephony tones (no speech)'});return;}
       this.emit('status',{status:'Listening completed; recognizing speech'});
+      this.transcribing=true;
       const text=await this.stt(input,{signal:controller.signal}),clean=String(text||'').replace(/[^a-z0-9]/gi,'').toLowerCase();
+      if(/^(thankyouforwatching|thanksforwatching|pleasesubscribe|subtitlesby)/.test(clean)){
+        this.emit('transcript',{role:'caller',kind:'unclear',text:'No clear words recognized. This may be noise or speech the configured recognizer could not transcribe.',durationMs:Math.round(input.length/8)});
+        return;
+      }
+      const displayText=formatSpokenDigits(text);this.transcribing=false;
       if(this.epoch!==epoch||this.mode!=='ai')return;
       const durationMs=Math.round(input.length/8);
       if(!text||clean.length<3||(this.history.length===0&&['you','the','um','uh','a','to'].includes(clean))){
@@ -248,7 +254,7 @@ export class VoiceSession {
       if(/^(bye|good ?bye|thank you|thanks|you|ok|okay|yes|hello|hi|hey)$/.test(clean)){
         const pcm=decodeMuLaw(input);let sumSq=0;for(const sample of pcm)sumSq+=sample*sample;
         const rms=Math.sqrt(sumSq/Math.max(1,pcm.length));
-        if(durationMs<1100&&rms<650){
+        if(durationMs<2000&&rms<1500){
           this.emit('transcript',{role:'caller',kind:'unclear',text:'No clear words recognized. This may be noise or speech the configured recognizer could not transcribe.',durationMs});
           return;
         }
@@ -264,7 +270,7 @@ export class VoiceSession {
       if(!this.conversed)this.openingText=opening;
       if(isCarrierFragment(text)&&!isVoicemailGreeting(opening)&&!isPersonalVoicemailGreeting(opening)){
         this.carrierSuspect=true;
-        this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
+        this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
         this.emit('status',{status:'Carrier announcement detected; listening for the greeting and beep'});
         return;
       }
@@ -272,34 +278,34 @@ export class VoiceSession {
       // name and stay on the line so the callee can choose to connect.
       if(isCallScreeningPrompt(text)&&!this.screeningNamed){
         this.screeningNamed=true;
-        this.emit('transcript',{role:'caller',text,kind:'screening',durationMs});
+        this.emit('transcript',{role:'caller',text:displayText,kind:'screening',durationMs});
         this.emit('status',{status:'Call screening prompt; stating my name and waiting to be connected'});
         await this.speak(String(this.profile?.name||'Arthur').split(' ')[0],epoch,controller.signal,{remember:true});
         return;
       }
       // Voicemail and full-mailbox prompts must take precedence over menu digits.
       if(isVoicemailGreeting(text)||isPersonalVoicemailGreeting(text)||isVoicemailGreeting(opening)||isPersonalVoicemailGreeting(opening)){
-        this.setMode('paused');this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
-        await this.onVoicemail(text,{requireBeep:true});return;
+        this.setMode('paused');this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
+        await this.onVoicemail(opening,{requireBeep:true});return;
       }
       // A "press N" menu in a call whose opening already smells like
       // voicemail (callback number, mailbox, leave-a-message) is a voicemail
       // menu: per Andrew's rule the menu is ignored and the message is left
       // after the beep - the digit is NOT pressed.
       if(!this.conversed&&detectIvrMenu(text)&&(this.carrierSuspect||/callback|leave a (?:message|callback)|mailbox|voice ?mail/i.test(opening))){
-        this.setMode('paused');this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});await this.onVoicemail(opening,{requireBeep:true});return;
+        this.setMode('paused');this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});await this.onVoicemail(opening,{requireBeep:true});return;
       }
       const ivrDigit=detectIvrMenu(text);
       if(ivrDigit&&this.ivrPresses<6&&(!this.history.some(m=>m.role==='user')||isIvrMenuText(text))){
         this.ivrPresses++;
-        this.emit('transcript',{role:'caller',text,kind:'speech',durationMs});this.emit('status',{status:`IVR menu detected; pressing ${ivrDigit}`});await this.sendDtmf(ivrDigit);return;
+        this.emit('transcript',{role:'caller',text:displayText,kind:'speech',durationMs});this.emit('status',{status:`IVR menu detected; pressing ${ivrDigit}`});await this.sendDtmf(ivrDigit);return;
       }
       if(isHoldPrompt(text)){
-        this.emit('transcript',{role:'caller',text,kind:'voicemail',durationMs});
+        this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
         this.emit('status',{status:'Hold/transfer announcement detected; waiting for live representative'});
         return;
       }
-      this.followups=0;this.resetCallerSilence();this.history.push({role:'user',content:text});this.emit('transcript',{role:'caller',text,kind:'speech',durationMs});this.emit('status',{status:'Thinking'});
+      this.followups=0;this.resetCallerSilence();this.history.push({role:'user',content:displayText});this.emit('transcript',{role:'caller',text:displayText,kind:'speech',durationMs});this.emit('status',{status:'Thinking'});
       const thinkCadenceDelay = (this.thinkDelayMs && this.thinkDelayMs <= 50)
         ? this.thinkDelayMs
         : Math.round((this.thinkDelayMs || 400) + (Math.random() * 120 - 60));
@@ -340,7 +346,7 @@ export class VoiceSession {
         this.emit('status',{status:'This turn failed; AI is listening for the next turn'});this.onError(e);
       }
     }finally{
-      clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;
+      clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;this.transcribing=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;
       if(this.pending)void this.drain();else if(!this.playing)this.armIdle();
     }
   }
@@ -371,14 +377,14 @@ export class VoiceSession {
       this.emit('status',{status:'Carrier playback acknowledgment missing'});
       this.onError(new Error('Carrier did not acknowledge speech playback'));
       if(final){this.mark=null;this.mode='paused';void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);}
-      else{this.interrupt();this.detector.reset();this.armIdle();}
+      else{this.interrupt();if(this.conversed)this.detector.reset();this.armIdle();}
     },Math.ceil(audio.length/8)+15000);
     this.playbackTimer.unref?.();
     return true;
   }
   markPlayed(name) {
     if(!this.mark||name!==this.mark||this.closed)return;
-    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;this.detector.reset();
+    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;if(this.conversed)this.detector.reset();
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){
