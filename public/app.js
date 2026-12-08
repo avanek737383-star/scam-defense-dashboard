@@ -997,29 +997,26 @@ function testLiveSound(){
   const master=audioContext.createGain();master.gain.value=0.8;
   const shaper=audioContext.createWaveShaper();const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}shaper.curve=curve;
   const filter=audioContext.createBiquadFilter();filter.type='lowpass';filter.Q.value=1.2;
-  filter.frequency.setValueAtTime(1600,t0);filter.frequency.exponentialRampToValueAtTime(700,t0+0.8);
+  filter.frequency.setValueAtTime(1600,t0);filter.frequency.exponentialRampToValueAtTime(700,t0+0.9);
   master.connect(shaper);shaper.connect(filter);filter.connect(monitorGain||audioContext.destination);
-  // Re-voiced upward (the old recipe lived under ~300 Hz, below what laptop
-  // speakers reproduce) and the sputter is plain gain automation now - no
-  // oscillator wired into an AudioParam that also carries automation.
-  const burst=(f0,f1,dur,delay)=>{
-    const t=t0+delay;
-    const g=audioContext.createGain();g.connect(master);
-    const steps=Math.max(2,Math.round(dur*26)),env=new Float32Array(steps+1);
-    for(let i=0;i<=steps;i++)env[i]=i%2?0.15:0.5;
-    g.gain.setValueCurveAtTime(env,t,dur);
-    g.gain.setValueAtTime(env[steps],t+dur);g.gain.linearRampToValueAtTime(0.0001,t+dur+0.03);
-    const o=audioContext.createOscillator();o.type='sawtooth';
-    o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur);
-    const sub=audioContext.createOscillator();sub.type='square';
-    sub.frequency.setValueAtTime(f0/2,t);sub.frequency.exponentialRampToValueAtTime(f1/2,t+dur);
-    const sg=audioContext.createGain();sg.gain.value=0.3;sub.connect(sg);sg.connect(g);
-    o.connect(g);
-    o.start(t);sub.start(t);o.stop(t+dur+0.05);sub.stop(t+dur+0.05);
-    setTimeout(()=>{try{o.disconnect();sub.disconnect();g.disconnect();}catch{}},(delay+dur+0.4)*1000+1200);
-  };
-  burst(210,140,0.16,0);
-  burst(190,95,0.52,0.21);
+  // Single clean test tone (Andrew's call, Dec 8, 2026): one continuous
+  // burst with a smooth swell and decay. The previous recipe played two
+  // short bursts with a sputtering gain curve, which read as a stutter
+  // instead of one sustained tone.
+  const dur=0.9;
+  const g=audioContext.createGain();g.connect(master);
+  g.gain.setValueAtTime(0.0001,t0);
+  g.gain.exponentialRampToValueAtTime(0.5,t0+0.08);
+  g.gain.setValueAtTime(0.5,t0+dur-0.25);
+  g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  const o=audioContext.createOscillator();o.type='sawtooth';
+  o.frequency.setValueAtTime(205,t0);o.frequency.exponentialRampToValueAtTime(110,t0+dur);
+  const sub=audioContext.createOscillator();sub.type='square';
+  sub.frequency.setValueAtTime(205/2,t0);sub.frequency.exponentialRampToValueAtTime(110/2,t0+dur);
+  const sg=audioContext.createGain();sg.gain.value=0.3;sub.connect(sg);sg.connect(g);
+  o.connect(g);
+  o.start(t0);sub.start(t0);o.stop(t0+dur+0.05);sub.stop(t0+dur+0.05);
+  setTimeout(()=>{try{o.disconnect();sub.disconnect();g.disconnect();}catch{}},(dur+0.4)*1000+1200);
   setTimeout(()=>{try{master.disconnect();shaper.disconnect();filter.disconnect();}catch{}},2600);
 }
 $('#enable-audio').onclick=()=>{
