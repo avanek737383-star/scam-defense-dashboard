@@ -43,6 +43,7 @@ fi
 print -r -- "$$" > "$LOCK/launcher.pid"
 server_pid=''
 cleaned=0
+deliberate=0
 serve_active=0
 funnel_active=0
 cleanup() {
@@ -61,7 +62,42 @@ cleanup() {
   echo 'Dashboard stopped. Its network routes and screen-awake lock are released.'
 }
 trap cleanup EXIT
-trap 'cleanup; exit 0' INT TERM
+# Self-close this Terminal tab on a DELIBERATE Ctrl+C only (the INT/TERM
+# trap above arms it). A server crash or any other exit leaves the tab
+# open with the evidence. The detached helper waits for the shell's
+# session-save to finish, then closes this tab: the window itself when
+# it is the only tab, otherwise just this tab via Cmd+W.
+arm_self_close() {
+  local self_tty
+  self_tty="$(tty 2>/dev/null || true)"
+  if [[ -n "$self_tty" && "$self_tty" != "not a tty" ]]; then
+    ( sleep 1
+      osascript - "$self_tty" <<'CLOSER'
+on run argv
+  set targetTTY to item 1 of argv
+  tell application "Terminal"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if (tty of t) is targetTTY then
+          if (count of tabs of w) is 1 then
+            close w
+          else
+            set index of w to 1
+            set selected of t to true
+            tell application "System Events" to keystroke "w" using command down
+          end if
+          return
+        end if
+      end repeat
+    end repeat
+  end tell
+end run
+CLOSER
+    ) >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
+}
+trap 'deliberate=1; cleanup; arm_self_close; exit 0' INT TERM
 if curl -fsS --max-time 1 http://127.0.0.1:8787/ >/dev/null 2>&1; then
   echo 'Port 8787 is already in use. Stop the existing dashboard before starting this session.'
   exit 1
