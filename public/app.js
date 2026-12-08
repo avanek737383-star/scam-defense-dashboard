@@ -188,6 +188,7 @@ function updateQueueUI(queueData){
 const callViews=new Map(),endedCallIds=new Set();
 try{const storedSound=localStorage.getItem('scam-monitor-sound');audioEnabled=storedSound?storedSound==='on':window.matchMedia('(hover: hover) and (pointer: fine)').matches;}catch{}
 
+let wakeLockWanted=false;
 async function requestWakeLock(){if('wakeLock' in navigator){try{if(!wakeLock||wakeLock.released){wakeLock=await navigator.wakeLock.request('screen');wakeLock.addEventListener('release',()=>{wakeLock=null;updateWakeLockUI();});updateWakeLockUI();}}catch{updateWakeLockUI();}}}
 function releaseWakeLock(){if(wakeLock){wakeLock.release().catch(()=>{});wakeLock=null;updateWakeLockUI();}}
 function updateWakeLockUI(){const el=$('#wake-lock-pill');if(!el)return;if(wakeLock&&!wakeLock.released){el.textContent='☀️ Screen Kept Awake';el.className='pill-awake';el.title='Screen Wake Lock is active. Display will stay on while viewing this dashboard.';}else{el.textContent='🌙 Screen Normal';el.className='pill-sleep';el.title='Tap to keep display awake.';}}
@@ -1811,13 +1812,12 @@ $('#clear-data').onclick=()=>{
 setInterval(()=>{void api('/api/heartbeat',{method:'POST'}).catch(()=>{});void refresh();},15000);
 
 const wakeBtn=$('#wake-lock-pill');
-if(wakeBtn)wakeBtn.onclick=()=>{if(wakeLock&&!wakeLock.released)releaseWakeLock();else void requestWakeLock();};
+if(wakeBtn)wakeBtn.onclick=()=>{if(wakeLock&&!wakeLock.released){wakeLockWanted=false;releaseWakeLock();}else{wakeLockWanted=true;void requestWakeLock();}};
 ['click','touchstart','touchend','pointerdown'].forEach(ev=>window.addEventListener(ev,()=>{
-  if(!wakeLock||wakeLock.released)void requestWakeLock();
   if(audioEnabled&&(!audioContext||audioContext.state!=='running'))void recoverMonitorAudio();
 },{passive:true}));
 $('#audio-health')?.addEventListener('click',()=>{if(audioEnabled&&audioContext?.state!=='running')void recoverMonitorAudio();});
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();void requestWakeLock();void refresh();}});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();if(wakeLockWanted)void requestWakeLock();void refresh();}});
 window.addEventListener('pageshow',()=>{if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();void refresh();});
 window.addEventListener('focus',()=>{void refresh();});
 window.addEventListener('pagehide',()=>{trialStream?.getTracks().forEach(t=>t.stop());});
@@ -1830,7 +1830,7 @@ void refresh();
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='visible'){
     if(audioEnabled){void audioReady();ensureKeepAlive();}
-    if(wakeLock===null)void requestWakeLock();
+    if(wakeLockWanted&&wakeLock===null)void requestWakeLock();
   }
 });
 
