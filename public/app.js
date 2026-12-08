@@ -207,8 +207,10 @@ async function api(path,options={}){
   return d;
 }
 function message(text,isError=false,{undoCase=null}={}){
-  const el=$('#message');if(!el)return;el.textContent=text;el.style.color=isError?'var(--red)':'var(--lime)';
   lastRemovedCase=undoCase;$('#undo-remove').hidden=!undoCase;
+  const el=$('#message');
+  if(el){el.textContent=text;el.style.color=isError?'var(--red)':'var(--lime)';return;}
+  if(isError){const cs=$('#call-status');if(cs)cs.textContent=text;}
 }
 async function action(fn){try{await fn();}catch(e){message(e.message,true);}}
 function formatStatus(status){if(status==='ringing')return '🔔 Calling remote party…';if(status==='queued')return '⏳ Queued with carrier…';if(status==='initiated')return '📞 Initiating call…';if(status==='in-progress')return '🟢 Connected & listening';if(status==='audio-connecting')return 'Connected; opening live audio…';if(status==='dialing')return 'Dialing';if(status==='completed')return 'Call completed.';return status||'';}
@@ -279,10 +281,6 @@ function renderWagon(){
       <div class="wagon-reason">${esc(c.reason||'No extra context')}</div>
       <div class="wagon-action">
         <button type="button" class="wagon-call-btn" data-id="${c.id}" ${!twilioConfigured||systemStopped?'disabled':''}>📞 Call Target</button>
-        ${c.masterSummary?.text?`<details class="case-memory" data-id="${esc(c.id)}" ${expandedMemories.has(c.id)?'open':''}>
-          <summary>Post-call summary (local only)</summary>
-          <div class="case-memory-body"><p>${esc(c.masterSummary.text)}</p><span class="muted">AI-generated post-call notes · Local only; not sent to the AI</span></div>
-        </details>`:''}
         <div class="wagon-config-row">
           <div class="call-stepper" title="Number of calls to place (1–40)">
             <button type="button" class="step-btn step-dec" data-id="${c.id}">-</button>
@@ -927,7 +925,7 @@ async function audioReady({gesture=false}={}){
     if(!audioContext||audioContext.state==='closed'){
       const Constructor=window.AudioContext||window.webkitAudioContext;
       audioContext=new Constructor({latencyHint:'interactive'});
-      monitorGain=audioContext.createGain();monitorGain.gain.value=1;
+      monitorGain=audioContext.createGain();monitorGain.gain.value=1.5;
       monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
       audioContext.onstatechange=()=>{updateAudioHealth();if(audioContext?.state==='running')ensureKeepAlive();};
     }
@@ -1046,7 +1044,7 @@ $('#enable-audio').onclick=()=>{
   audioEnabled=!audioEnabled;
   try{localStorage.setItem('scam-monitor-sound',audioEnabled?'on':'off');}catch{}
   if(audioEnabled){
-    if(monitorGain)monitorGain.gain.value=1;
+    if(monitorGain)monitorGain.gain.value=1.5;
     void recoverMonitorAudio().then(()=>{if(active&&(callViews.get(active)?.callStatus||callViews.get(active)?.status)==='ringing')startRingback();});
   }else{
     if(monitorGain)monitorGain.gain.value=0;
