@@ -991,9 +991,31 @@ function recoverMonitorSocket(){
   if(!live)return;
   if(!ws||ws.readyState!==WebSocket.OPEN||Date.now()-lastMonitorMessageAt>10000){disconnect();connect();}
 }
-function testLiveSound(){
+const soundBuffers={};
+async function loadSoundBuffer(url){
+  if(soundBuffers[url])return soundBuffers[url];
+  const res=await fetch(url);if(!res.ok)throw new Error('sound fetch failed: '+url);
+  const buf=await audioContext.decodeAudioData(await res.arrayBuffer());
+  soundBuffers[url]=buf;return buf;
+}
+async function playSoundFile(url,volume){
+  if(!audioContext||audioContext.state!=='running')return false;
+  try{
+    const buf=await loadSoundBuffer(url);
+    const src=audioContext.createBufferSource();src.buffer=buf;
+    const g=audioContext.createGain();g.gain.value=volume;
+    src.connect(g);g.connect(monitorGain||audioContext.destination);
+    src.start();src.onended=()=>{try{src.disconnect();g.disconnect();}catch{}};
+    return true;
+  }catch{return false;}
+}
+async function testLiveSound(){
   if(!audioContext||!audioEnabled)return;
   if(audioContext.state!=='running'){updateAudioHealth();return;}
+  // The default test sound is the recorded effect in sounds/ (Andrew's
+  // pick, Dec 8, 2026) at 60% volume; the synthesized tone below remains
+  // as the fallback if the file cannot be loaded or decoded.
+  if(await playSoundFile('/sounds/test-sound.mp3',0.6))return;
   const t0=audioContext.currentTime+0.03;
   const master=audioContext.createGain();master.gain.value=0.8;
   const shaper=audioContext.createWaveShaper();const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}shaper.curve=curve;
@@ -1038,7 +1060,7 @@ $('#enable-audio').onclick=()=>{
 };
 $('#test-sound').onclick=()=>{void recoverMonitorAudio().then(async ready=>{
   if(!ready)return;
-  testLiveSound();
+  await testLiveSound();
   // Self-check: the test tone routes through monitorAnalyser, so a graph
   // wedged in the state where the context claims 'running' but nothing
   // is audible leaves the analyser flat. Detect that, rebuild the graph
@@ -1653,6 +1675,10 @@ if($('#empty-trash')){
 
 async function hangupTone(){
   await audioReady();if(!audioContext||audioContext.state!=='running')return;
+  // The default hangup sound is the recorded effect in sounds/ (Andrew's
+  // pick, Dec 8, 2026) at 50% volume; the synthesized two-tone below
+  // remains as the fallback.
+  if(await playSoundFile('/sounds/hangup-sound.mp3',0.5))return;
   const now=audioContext.currentTime;
   const gvTones=[{f:493.88,dur:0.13,gap:0.02},{f:392.00,dur:0.26,gap:0}];
   let start=now;
