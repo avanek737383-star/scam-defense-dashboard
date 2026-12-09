@@ -106,7 +106,7 @@ export class VoiceSession {
     const controller=new AbortController();this.controller=controller;this.busy=true;this.greetingPreparing=true;this.pauseCallerSilence();
     try { await this.speak(text,this.epoch,controller.signal,{greeting:true}); }
     catch(e) { if(e.name!=='AbortError')this.onError(e); }
-    finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pendingQueue.length)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
+    finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pendingQueue.length||this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
   }
   async speakDirect(text) {
     clearTimeout(this.greetingTimer);
@@ -126,7 +126,7 @@ export class VoiceSession {
     } finally {
       this.busy=false;this.maybeFireBeepVoicemail();
       if(this.controller===controller)this.controller=null;
-      if(this.pendingQueue.length)void this.drain();
+      if(this.pendingQueue.length||this.pending)void this.drain();
       else if(!this.playing)this.armIdle();
     }
   }
@@ -140,7 +140,7 @@ export class VoiceSession {
   }
   // Fire the latched beep the moment the session is free to act on it.
   maybeFireBeepVoicemail(){
-    if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.pendingQueue.length||this.mode!=='ai'||this.finishing||this.closed)return;
+    if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.pendingQueue.length||this.pending||this.mode!=='ai'||this.finishing||this.closed)return;
     // Flush the greeting tail before firing (Andrew, Dec 8, 2026): the rest
     // of the greeting -- the name, "at the tone, please record your
     // message" -- can still be buffered in the recognizer when the beep
@@ -234,8 +234,9 @@ export class VoiceSession {
     }
   }
   async drain() {
-    if(this.busy||this.playing||!this.pendingQueue.length||this.closed||this.mode!=='ai'||this.finishing)return;
+    if(this.busy||this.playing||(!this.pendingQueue.length&&!this.pending)||this.closed||this.mode!=='ai'||this.finishing)return;
     this.cancelIdle();this.pauseCallerSilence();this.busy=true;
+    if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
     const input=this.pendingQueue.shift();const epoch=this.epoch,controller=new AbortController();this.controller=controller;
     let cueTimer,cuePromise;
     try {
@@ -366,7 +367,7 @@ export class VoiceSession {
       }
     }finally{
       clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;this.transcribing=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;
-      if(this.pendingQueue.length)void this.drain();else if(!this.playing)this.armIdle();
+      if(this.pendingQueue.length||this.pending)void this.drain();else if(!this.playing)this.armIdle();
     }
   }
   async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false}={}) {
@@ -411,7 +412,7 @@ export class VoiceSession {
       void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
     }else{
       this.emit('status',{status:this.busy?'Thinking':'Listening'});
-      if(this.pendingQueue.length)void this.drain();else this.armIdle();
+      if(this.pendingQueue.length||this.pending)void this.drain();else this.armIdle();
     }
   }
   operatorAudio(bytes) { if(this.mode==='human'&&!this.closed){this.send({event:'media',media:{payload:bytes.toString('base64')}});this.emit('audio',{track:'operator',payload:bytes.toString('base64')});} }
