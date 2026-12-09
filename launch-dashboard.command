@@ -62,6 +62,22 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   fi
 fi
 print -r -- "$$" > "$LOCK/launcher.pid"
+# Session logging (Dec 9, 2026): mirror everything this launcher and the
+# server print — startup banners, warnings, call activity, shutdown —
+# to a per-session log file under data/logs/. The Terminal tab stays the
+# live view; the log is the black box, so an unexpected exit leaves
+# evidence behind instead of dying with its tab (the Dec 9 mystery: a
+# closed tab took the session's whole output history with it). Past
+# logs prune to the newest 30. If tee is somehow unavailable the
+# launcher runs exactly as before, unlogged.
+if [[ -x /usr/bin/tee ]]; then
+  SESSION_LOG_DIR="$PROJECT_DIR/data/logs"
+  mkdir -p "$SESSION_LOG_DIR"
+  SESSION_LOG="$SESSION_LOG_DIR/session-$(date +%Y%m%d-%H%M%S).log"
+  find "$SESSION_LOG_DIR" -name 'session-*.log' -type f | sort -r | tail -n +31 | while read -r old_log; do rm -f "$old_log"; done
+  exec > >(tee -a "$SESSION_LOG") 2>&1
+  echo "Session log: $SESSION_LOG"
+fi
 server_pid=''
 cleaned=0
 deliberate=0
