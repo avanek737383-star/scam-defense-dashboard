@@ -124,6 +124,16 @@ if curl -fsS --max-time 1 http://127.0.0.1:8787/ >/dev/null 2>&1; then
   echo 'Port 8787 is already in use. Stop the existing dashboard before starting this session.'
   exit 1
 fi
+# Derive the Twilio webhook base from the node's CURRENT Tailscale DNS
+# name (Dec 8, 2026): the original node name's funnel silently stopped
+# routing after the node was renamed (Twilio got HTTP 502 while the
+# current name's funnel worked), so a hardcoded public base goes stale.
+# Exporting it here overrides the .env value for this process only.
+WEBHOOK_HOST=$("$TAILSCALE" status --json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null)
+if [[ -n "$WEBHOOK_HOST" ]]; then
+  export WEBHOOK_PUBLIC_BASE_URL="https://$WEBHOOK_HOST"
+  echo "Twilio webhook base: $WEBHOOK_PUBLIC_BASE_URL"
+fi
 /opt/homebrew/bin/node --env-file-if-exists="$PROJECT_DIR/.env" "$PROJECT_DIR/server.mjs" &
 server_pid=$!
 print -r -- "$server_pid" > "$LOCK/server.pid"
