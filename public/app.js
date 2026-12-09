@@ -17,6 +17,7 @@ function savePersistentSettings(){
   }catch{}
 }
 let repeatQueue={caseId:null,total:1,remaining:0,directVoicemail:false,timer:null};
+let callInMotion=false;
 let activeDuoPartnerId=null,voicemailWaitStart=null;
 
 function syncStepperEditability(){
@@ -276,24 +277,24 @@ function renderWagon(){
         <div class="wagon-header-meta">
           ${reddit?'<span class="reddit-badge">Reddit</span>':''}
           ${c.pitchObserved?'<span class="pitch-badge">Pitch observed</span>':''}
-          <button type="button" class="case-del" data-id="${c.id}" title="Move to Inactive numbers">✕</button>
+          <button type="button" class="case-del" data-id="${c.id}" title="Move to Inactive numbers" ${callInMotion?'disabled':''}>✕</button>
         </div>
       </div>
       <div class="wagon-phone">${esc(ScamPhoneFormat.display(c.phone))}</div>
       <div class="wagon-reason">${esc(c.reason||'No extra context')}</div>
       <div class="wagon-action">
-        <button type="button" class="wagon-call-btn" data-id="${c.id}" ${!twilioConfigured||systemStopped?'disabled':''}>📞 Call Target</button>
+        <button type="button" class="wagon-call-btn" data-id="${c.id}" ${!twilioConfigured||systemStopped||callInMotion?'disabled':''}>📞 Call Target</button>
         <div class="wagon-config-row">
           <div class="call-stepper" title="Number of calls to place (1–40)">
-            <button type="button" class="step-btn step-dec" data-id="${c.id}">-</button>
-            <input type="text" inputmode="numeric" pattern="[0-9]*" class="step-count step-count-input" data-id="${c.id}" value="${getRepeatCount(c.id)}" aria-label="Number of calls to place" ${mobile||clone||window.matchMedia('(pointer: coarse)').matches?'readonly tabindex="-1"':''}>
-            <button type="button" class="step-btn step-inc" data-id="${c.id}">+</button>
+            <button type="button" class="step-btn step-dec" data-id="${c.id}" ${callInMotion?'disabled':''}>-</button>
+            <input type="text" inputmode="numeric" pattern="[0-9]*" class="step-count step-count-input" data-id="${c.id}" value="${getRepeatCount(c.id)}" aria-label="Number of calls to place" ${mobile||clone||window.matchMedia('(pointer: coarse)').matches?'readonly tabindex="-1"':''} ${callInMotion?'disabled':''}>
+            <button type="button" class="step-btn step-inc" data-id="${c.id}" ${callInMotion?'disabled':''}>+</button>
           </div>
-          <button type="button" class="vm-mode-btn ${isDirectVm(c.id)?'active':''}" data-id="${c.id}" title="Toggle Direct Voicemail Mode">
+          <button type="button" class="vm-mode-btn ${isDirectVm(c.id)?'active':''}" data-id="${c.id}" title="Toggle Direct Voicemail Mode" ${callInMotion?'disabled':''}>
             📼 Direct VM: ${isDirectVm(c.id)?'ON':'OFF'}
           </button>
         </div>
-        <button type="button" class="case-edit text-button" data-id="${c.id}">Edit case</button>
+        <button type="button" class="case-edit text-button" data-id="${c.id}" ${callInMotion?'disabled':''}>Edit case</button>
       </div>
     </div>
   `;}).join('');
@@ -567,6 +568,10 @@ async function refreshState({selectCaseId}={}){
     twilioConfigured=!!s.twilioConfigured;
     systemStopped=!!s.stopped;
     const activeCalls=(s.calls||[]).filter(call=>!call.ended&&!endedCallIds.has(call.id));
+    // Case-card interlock (Andrew, Dec 8, 2026): while any call is live or a
+    // repeat queue is working, every case card's controls are inert -- only
+    // ending the call stays available, and that lives in the call panel.
+    callInMotion=activeCalls.length>0||(s.queue?.active===true);
     const currentCall=activeCalls.find(call=>call.id===active)||activeCalls[0];
     const queuedCaseId=s.queue?.active?s.queue.caseId:null;
     const rememberedCall=!restoredLastCall?s.lastCall:null;
@@ -929,7 +934,12 @@ function updateAudioHealth(){
   // even mid-call -- the test plays through the analyser tap.
   const tView=active?callViews.get(active):null;
   const callLive=!!tView&&['in-progress','ringing','Connected'].includes(tView.callStatus||tView.status);
-  $('#test-sound').disabled=testSoundPlaying||(audioEnabled&&callLive);
+  // Andrew's rule (Dec 8, 2026; supersedes the same-day analyser-tap
+  // exception above): Test Sound is pressable only when Sound is ON, no
+  // test is playing, and no call is live. With Sound OFF it stays locked,
+  // so an accidental tap cannot fire a silent test.
+  $('#test-sound').disabled=testSoundPlaying||!audioEnabled||callLive;
+  $('#test-sound').title=audioEnabled?'':'Turn Sound on to use Test Sound';
 }
 
 async function audioReady({gesture=false}={}){
