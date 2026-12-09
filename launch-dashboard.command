@@ -138,6 +138,26 @@ if (( ! ready )); then echo 'Dashboard did not start.'; exit 1; fi
 serve_active=1
 "$TAILSCALE" funnel --bg --https=443 http://127.0.0.1:8788
 funnel_active=1
+# Verify the Twilio path before declaring readiness (Dec 8, 2026): when
+# Twilio cannot reach the listener on 8788 its calls die in seconds and
+# the panel sticks on "Queued with carrier..." with no error anywhere.
+# Fail loud here instead. An unsigned probe must be answered 403 by the
+# listener's signature gate.
+twilio_ok=0
+for i in {1..50}; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 -X POST "http://127.0.0.1:8788/twilio/voice/outbound?id=launcher-probe" -d 'CallSid=probe' 2>/dev/null)
+  if [[ "$code" == "403" ]]; then twilio_ok=1; break; fi
+  sleep 0.2
+done
+if (( ! twilio_ok )); then
+  echo ''
+  echo 'WARNING: The Twilio listener on port 8788 is not answering.'
+  echo 'Calls will stick on "Queued with carrier..." until this is fixed.'
+  echo 'Tell Muse: "dashboard Twilio listener check failed at launch".'
+fi
+if ! "$TAILSCALE" funnel status 2>/dev/null | grep -q 'proxy http://127.0.0.1:8788'; then
+  "$TAILSCALE" funnel --bg --https=443 http://127.0.0.1:8788 >/dev/null 2>&1 || true
+fi
 echo '\nScam Defense Dashboard is running.'
 echo 'Keep this Terminal window open. Press Control+C here to shut everything down.'
 echo 'The Stop app in Desktop/mining et. al cmds is the backup stop control.'
