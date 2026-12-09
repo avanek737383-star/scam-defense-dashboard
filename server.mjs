@@ -16,7 +16,7 @@ import {runImageOcr,extractCaseFromOcr} from './case-ocr.mjs';
 export {normalizePhoneNumber};
 const root=fileURLToPath(new URL('.',import.meta.url)),dataDir=process.env.DATA_DIR||join(root,'data');
 await mkdir(dataDir,{recursive:true,mode:0o700});
-const store={cases:[],trash:[],events:[],stats:{totalCalls:0,totalDurationSeconds:0,totalVoicemails:0},stopped:false};try{Object.assign(store,JSON.parse(await readFile(join(dataDir,'state.json'),'utf8')));}catch(e){if(e.code!=='ENOENT')throw new Error('Stored dashboard data is invalid; restore it before starting.');}if(!store.trash)store.trash=[];
+const store={cases:[],trash:[],events:[],stats:{totalCalls:0,totalDurationSeconds:0,totalVoicemails:0},stopped:false};let diskBaseline={cases:[],trash:[],events:[]};try{const rawState=await readFile(join(dataDir,'state.json'),'utf8');Object.assign(store,JSON.parse(rawState));diskBaseline=JSON.parse(rawState);}catch(e){if(e.code!=='ENOENT')throw new Error('Stored dashboard data is invalid; restore it before starting.');}if(!store.trash)store.trash=[];
 let lastCall=null;
 const lastCallByPhone={};
 const phoneKey10=p=>String(p||'').replace(/[^0-9]/g,'').slice(-10);
@@ -36,7 +36,26 @@ try{
   }
   store.stats={totalCalls:count,totalDurationSeconds:Math.round(dur),totalVoicemails:vms};
 }catch{}
-let persistQueue=Promise.resolve();function persist(){const snapshot=JSON.stringify(store,null,2);persistQueue=persistQueue.catch(()=>{}).then(async()=>{const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,join(dataDir,'state.json'));});return persistQueue;}
+// State-save reconciliation (Dec 9, 2026): the server holds state in memory
+// and rewrites state.json from that memory, so an edit made directly to the
+// file while the server runs (a logging script appending an event, a note
+// added file-side) used to be silently destroyed by the next save — that is
+// how the Dec 8 Helen-reply log entry vanished. persist() now re-reads the
+// file before writing and three-way merges it against diskBaseline, the
+// content this server last loaded or wrote: records an outside editor ADDED
+// survive, records the server itself deleted stay deleted, and fields the
+// server changed win over the outside copy (notes and record arrays merge).
+const stateFile=join(dataDir,'state.json');
+const sameJson=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function unionArrayValues(mem,disk){const out=[...mem];for(const v of disk)if(!out.some(x=>sameJson(x,v)))out.push(v);return out;}
+function keyedRecordUnion(mem,disk){const keyOf=o=>o&&typeof o==='object'?(o.id||o.callId||null):null;if(!mem.every(o=>keyOf(o))||!disk.every(o=>keyOf(o)))return null;const seen=new Set(mem.map(keyOf)),out=[...mem];for(const o of disk)if(!seen.has(keyOf(o))){out.push(o);seen.add(keyOf(o));}return out;}
+function mergeNotesText(mem,disk){if(mem===disk)return mem;if(!mem)return disk;if(!disk)return mem;if(disk.includes(mem))return disk;if(mem.includes(disk))return mem;const lines=String(mem).split('\n'),seen=new Set(lines.map(l=>l.trim()));for(const l of String(disk).split('\n'))if(!seen.has(l.trim())){lines.push(l);seen.add(l.trim());}return lines.join('\n');}
+function mergeRecordFields(mem,disk,base){const out={...mem};for(const k of Object.keys(disk)){if(!(k in mem)){out[k]=disk[k];continue;}const mv=mem[k],dv=disk[k],bv=base?base[k]:undefined;if(sameJson(mv,dv))continue;if(base&&sameJson(mv,bv)){out[k]=dv;continue;}if(base&&sameJson(dv,bv))continue;if(Array.isArray(mv)&&Array.isArray(dv)){out[k]=keyedRecordUnion(mv,dv)||unionArrayValues(mv,dv);continue;}if(k==='notes'&&typeof mv==='string'&&typeof dv==='string'){out[k]=mergeNotesText(mv,dv);continue;}}return out;}
+function locateRecords(lists){const m=new Map();for(const name of['cases','trash'])for(const c of lists[name]||[])if(c&&c.id)m.set(c.id,{list:name,rec:c});return m;}
+function reconcileCases(disk){const baseMap=locateRecords(diskBaseline),diskMap=locateRecords(disk),memMap=locateRecords(store),merged={cases:[],trash:[]};for(const[id,m]of memMap){const d=diskMap.get(id),b=baseMap.get(id);let rec=m.rec,list=m.list;if(d){rec=mergeRecordFields(m.rec,d.rec,b?b.rec:null);if(d.list!==m.list&&b&&d.list!==b.list&&m.list===b.list)list=d.list;}merged[list].push(rec);}for(const[id,d]of diskMap){if(memMap.has(id))continue;const b=baseMap.get(id);if(b&&sameJson(d.rec,b.rec))continue;merged[d.list].push(d.rec);}store.cases=merged.cases;store.trash=merged.trash;}
+function reconcileEvents(disk){const baseById=new Map((diskBaseline.events||[]).filter(e=>e&&e.id).map(e=>[e.id,e])),byId=new Map();for(const e of store.events)if(e&&e.id)byId.set(e.id,e);for(const e of disk.events||[]){if(!e||!e.id||byId.has(e.id))continue;const b=baseById.get(e.id);if(b&&sameJson(e,b))continue;byId.set(e.id,e);}store.events=[...byId.values()].sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));}
+function reconcileWithDisk(disk){if(!disk||typeof disk!=='object')return;reconcileCases(disk);reconcileEvents(disk);}
+let persistQueue=Promise.resolve();function persist(){persistQueue=persistQueue.catch(()=>{}).then(async()=>{try{const disk=JSON.parse(await readFile(stateFile,'utf8'));if(!sameJson(disk,diskBaseline))reconcileWithDisk(disk);}catch(e){if(e.code!=='ENOENT')console.error('State save: could not re-read state.json to reconcile outside edits:',e.message);}const snapshot=JSON.stringify(store,null,2);const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,stateFile);diskBaseline=JSON.parse(snapshot);});return persistQueue;}
 // Migrate the former latched stop into the new hangup-only control.
 if(store.stopped){store.stopped=false;await persist();}
 function audit(action,detail=''){store.events.unshift({id:crypto.randomUUID(),at:new Date().toISOString(),action,detail});store.events=store.events.slice(0,150);void persist().catch(()=>console.error('Could not save dashboard state'));}
