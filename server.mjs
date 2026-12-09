@@ -58,7 +58,14 @@ function reconcileWithDisk(disk){if(!disk||typeof disk!=='object')return;reconci
 let persistQueue=Promise.resolve();function persist(){persistQueue=persistQueue.catch(()=>{}).then(async()=>{try{const disk=JSON.parse(await readFile(stateFile,'utf8'));if(!sameJson(disk,diskBaseline))reconcileWithDisk(disk);}catch(e){if(e.code!=='ENOENT')console.error('State save: could not re-read state.json to reconcile outside edits:',e.message);}const snapshot=JSON.stringify(store,null,2);const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,stateFile);diskBaseline=JSON.parse(snapshot);});return persistQueue;}
 // Migrate the former latched stop into the new hangup-only control.
 if(store.stopped){store.stopped=false;await persist();}
-function audit(action,detail=''){store.events.unshift({id:crypto.randomUUID(),at:new Date().toISOString(),action,detail});store.events=store.events.slice(0,150);void persist().catch(()=>console.error('Could not save dashboard state'));}
+function audit(action,detail='',extra=null){const event={id:crypto.randomUUID(),at:new Date().toISOString(),action,detail};if(extra)Object.assign(event,extra);store.events.unshift(event);store.events=store.events.slice(0,150);void persist().catch(()=>console.error('Could not save dashboard state'));}
+// Deletion audit trail (Dec 9, 2026): a permanently destroyed case leaves no
+// record of itself behind, and the events ring holds only the newest 150,
+// so every destructive case-lifecycle event snapshots the case's identifying
+// fields (id, phone, label, when it was trashed) into the event itself. The
+// event stays self-sufficient after the case is gone: a future disappearance
+// must explain itself.
+const caseSnapshot=item=>({id:item.id,phone:item.phone,label:item.label,...(item.archivedAt?{trashedAt:item.archivedAt}:{})});
 const sessions=new Map(),calls=new Map(),monitors=new Set();let modelLoaded=false,caffeinate=null,trialBusy=false,hangupInProgress=false;
 const publicBase=()=>String(process.env.WEBHOOK_PUBLIC_BASE_URL||'').replace(/\/$/,'');
 const json=(res,status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(data));};
@@ -176,7 +183,7 @@ function purgeFullMailboxCase(caseId, reason='Remote mailbox is full') {
   if(removed){
     void persist();
     void deleteCaseRecords([caseId]).catch(err=>console.error('Could not delete case records:',err));
-    audit('CASE_AUTO_PURGED', `${removed.label} (${reason} — permanently deleted)`);
+    audit('CASE_AUTO_PURGED', `${removed.label} (${reason} — permanently deleted)`,{case:caseSnapshot(removed)});
     broadcastAll({type:'state_updated', message:`${removed.label} mailbox is full — case permanently deleted.`});
   }
 }
@@ -370,10 +377,10 @@ const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'h
    }
    await persist();audit('CASE_UPDATED',c.label);return json(res,200,c);
  }
- if(req.method==='DELETE'&&url.pathname.startsWith('/api/cases/')){const caseId=url.pathname.slice('/api/cases/'.length);const item=store.cases.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found'});store.cases=store.cases.filter(c=>c.id!==caseId);item.archivedAt=new Date().toISOString();if(!store.trash)store.trash=[];store.trash.unshift(item);await persist();audit('CASE_ARCHIVED',item.label);return json(res,200,{ok:true,archived:true});}
- if(req.method==='POST'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/restore')){const caseId=url.pathname.slice('/api/cases/'.length, -'/restore'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found in recycle bin'});store.trash=store.trash.filter(c=>c.id!==caseId);delete item.archivedAt;store.cases.unshift(item);await persist();audit('CASE_RESTORED',item.label);return json(res,200,{ok:true,restored:true});}
- if(req.method==='DELETE'&&url.pathname.startsWith('/api/trash/')){const caseId=url.pathname.slice('/api/trash/'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Item not found'});store.trash=store.trash.filter(c=>c.id!==caseId);await persist();await deleteCaseRecords([caseId]);audit('CASE_PURGED',item.label);return json(res,200,{ok:true});}
- if(req.method==='DELETE'&&url.pathname==='/api/trash'){const deleted=store.trash.map(item=>item.id);store.trash=[];await persist();await deleteCaseRecords(deleted);audit('TRASH_EMPTIED');return json(res,200,{ok:true});}
+ if(req.method==='DELETE'&&url.pathname.startsWith('/api/cases/')){const caseId=url.pathname.slice('/api/cases/'.length);const item=store.cases.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found'});store.cases=store.cases.filter(c=>c.id!==caseId);item.archivedAt=new Date().toISOString();if(!store.trash)store.trash=[];store.trash.unshift(item);await persist();audit('CASE_TRASHED',item.label,{case:caseSnapshot(item)});return json(res,200,{ok:true,archived:true});}
+ if(req.method==='POST'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/restore')){const caseId=url.pathname.slice('/api/cases/'.length, -'/restore'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found in recycle bin'});store.trash=store.trash.filter(c=>c.id!==caseId);const snapshot=caseSnapshot(item);delete item.archivedAt;store.cases.unshift(item);await persist();audit('CASE_RESTORED',item.label,{case:snapshot});return json(res,200,{ok:true,restored:true});}
+ if(req.method==='DELETE'&&url.pathname.startsWith('/api/trash/')){const caseId=url.pathname.slice('/api/trash/'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Item not found'});store.trash=store.trash.filter(c=>c.id!==caseId);await persist();await deleteCaseRecords([caseId]);audit('CASE_DELETED',item.label,{case:caseSnapshot(item)});return json(res,200,{ok:true});}
+ if(req.method==='DELETE'&&url.pathname==='/api/trash'){const destroyed=store.trash.map(caseSnapshot);const deleted=destroyed.map(item=>item.id);store.trash=[];await persist();await deleteCaseRecords(deleted);audit('TRASH_EMPTIED',destroyed.length?destroyed.length+' case'+(destroyed.length===1?'':'s')+' permanently deleted: '+destroyed.map(item=>item.label).join(', '):'Trash emptied (no cases)',{cases:destroyed});return json(res,200,{ok:true});}
  if(req.method==='POST'&&url.pathname==='/api/calls'){
    const b=await parse(req),item=store.cases.find(c=>c.id===b.caseId);
    if(store.stopped||hangupInProgress)return json(res,409,{error:'Please wait for the current call to finish hanging up.'});
