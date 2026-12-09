@@ -654,7 +654,7 @@ function startRingback(){
     function tone(){
       if(audioContext.state!=='running')return;
       const now=audioContext.currentTime,g=audioContext.createGain();
-      g.gain.setValueAtTime(.05,now);g.gain.setValueAtTime(0,now+2);g.connect(audioContext.destination);
+      g.gain.setValueAtTime(.075,now);g.gain.setValueAtTime(0,now+2);g.connect(audioContext.destination);
       for(const frequency of [440,480]){
         const oscillator=audioContext.createOscillator();oscillator.frequency.value=frequency;oscillator.connect(g);
         ringbackNodes.add(oscillator);oscillator.onended=()=>{ringbackNodes.delete(oscillator);oscillator.disconnect();};
@@ -938,7 +938,7 @@ async function audioReady({gesture=false}={}){
     if(!audioContext||audioContext.state==='closed'){
       const Constructor=window.AudioContext||window.webkitAudioContext;
       audioContext=new Constructor({latencyHint:'interactive'});
-      monitorGain=audioContext.createGain();monitorGain.gain.value=1.5;
+      monitorGain=audioContext.createGain();monitorGain.gain.value=2.25;
       monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
       audioContext.onstatechange=()=>{updateAudioHealth();if(audioContext?.state==='running')ensureKeepAlive();};
     }
@@ -1024,14 +1024,16 @@ async function testLiveSound(onDone){
   if(!audioContext){if(onDone)onDone();return;}
   if(audioContext.state!=='running'){updateAudioHealth();if(onDone)onDone();return;}
   // The default test sound is the recorded effect in sounds/ (Andrew's
-  // pick, Dec 8, 2026) at 60% volume; the synthesized tone below remains
+  // pick, Dec 8, 2026), baked at 60% volume and played at 0.9 gain
+  // (playback raised +50% at Andrew's request, Dec 8, 2026); the
+  // synthesized tone below remains
   // as the fallback if the file cannot be loaded or decoded. It plays
   // through the analyser tap, so it stays audible when Sound is off
   // (monitor bus muted) -- Test sound must work with Sound off, even
   // during a call (Andrew's rule, Dec 8, 2026).
-  if(await playSoundFile('/sounds/test-sound.mp3',0.6,{tapAnalyser:true,onEnded:onDone}))return;
+  if(await playSoundFile('/sounds/test-sound.mp3',0.9,{tapAnalyser:true,onEnded:onDone}))return;
   const t0=audioContext.currentTime+0.03;
-  const master=audioContext.createGain();master.gain.value=0.8;
+  const master=audioContext.createGain();master.gain.value=1.2;
   const shaper=audioContext.createWaveShaper();const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}shaper.curve=curve;
   const filter=audioContext.createBiquadFilter();filter.type='lowpass';filter.Q.value=1.2;
   filter.frequency.setValueAtTime(1600,t0);filter.frequency.exponentialRampToValueAtTime(700,t0+0.9);
@@ -1061,7 +1063,7 @@ $('#enable-audio').onclick=()=>{
   audioEnabled=!audioEnabled;
   try{localStorage.setItem('scam-monitor-sound',audioEnabled?'on':'off');}catch{}
   if(audioEnabled){
-    if(monitorGain)monitorGain.gain.value=1.5;
+    if(monitorGain)monitorGain.gain.value=2.25;
     void recoverMonitorAudio().then(()=>{if(active&&(callViews.get(active)?.callStatus||callViews.get(active)?.status)==='ringing')startRingback();});
   }else{
     if(monitorGain)monitorGain.gain.value=0;
@@ -1715,16 +1717,17 @@ if($('#empty-trash')){
 async function hangupTone(){
   await audioReady();if(!audioContext||audioContext.state!=='running')return;
   // The default hangup sound is the recorded effect in sounds/ (Andrew's
-  // pick, Dec 8, 2026) at 50% volume; the synthesized two-tone below
-  // remains as the fallback.
-  if(await playSoundFile('/sounds/hangup-sound.mp3',0.5))return;
+  // pick, Dec 8, 2026), baked at 50% volume and played at 0.75 gain
+  // (playback raised +50% at Andrew's request, Dec 8, 2026); the
+  // synthesized two-tone below remains as the fallback.
+  if(await playSoundFile('/sounds/hangup-sound.mp3',0.75))return;
   const now=audioContext.currentTime;
   const gvTones=[{f:493.88,dur:0.13,gap:0.02},{f:392.00,dur:0.26,gap:0}];
   let start=now;
   for(const tone of gvTones){
     const osc=audioContext.createOscillator(),gain=audioContext.createGain();
     osc.type='sine';osc.frequency.setValueAtTime(tone.f,start);
-    gain.gain.setValueAtTime(0,start);gain.gain.linearRampToValueAtTime(0.15,start+0.015);
+    gain.gain.setValueAtTime(0,start);gain.gain.linearRampToValueAtTime(0.225,start+0.015);
     gain.gain.exponentialRampToValueAtTime(0.001,start+tone.dur);
     osc.connect(gain);gain.connect(monitorGain||audioContext.destination);
     osc.start(start);osc.stop(start+tone.dur);
