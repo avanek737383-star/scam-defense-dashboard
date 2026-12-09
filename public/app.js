@@ -561,7 +561,9 @@ function refresh(options={}){
 async function refreshState({selectCaseId}={}){
   try{
     const s=await api('/api/state');
-    void requestWakeLock();
+    // Wake lock is opt-in only (Andrew, Dec 8, 2026): request it solely when
+    // the user has tapped the pill this session. Never on by default.
+    if(wakeLockWanted)void requestWakeLock();
     twilioConfigured=!!s.twilioConfigured;
     systemStopped=!!s.stopped;
     const activeCalls=(s.calls||[]).filter(call=>!call.ended&&!endedCallIds.has(call.id));
@@ -582,8 +584,6 @@ async function refreshState({selectCaseId}={}){
     savedTrash=s.trash||[];
     const selectedIndex=savedCases.findIndex(c=>c.id===selectedId);
     if(selectedIndex>=0)currentWagonIndex=selectedIndex;
-    $('#ai-status').textContent=s.ai.loaded?'Local AI ready':s.ai.loading?'Loading local AI…':'AI ready for the next call';
-    $('#ai-status').className=s.ai.loaded?'ready':'not-ready';
     $('#case-count').textContent=savedCases.length;
     $('#trash-count').textContent=savedTrash.length;
     if($('#empty-trash'))$('#empty-trash').hidden=!savedTrash.length;
@@ -603,7 +603,12 @@ async function refreshState({selectCaseId}={}){
     const c=activeCalls.find(call=>call.id===active)||activeCalls[0];
     if(c){
       if(active!==c.id){
-        if(!active||endedCallIds.has(active)){disconnect();active=c.id;connect();}
+        // Follow the live call: switch the monitor whenever the call we are
+        // watching is no longer among the server's active calls (ended,
+        // replaced, or its 'ended' event was missed). Otherwise captions
+        // for the new call never stream and only burst in at hangup.
+        const monitoredGone=!active||endedCallIds.has(active)||!activeCalls.some(call=>call.id===active);
+        if(monitoredGone){disconnect();active=c.id;connect();}
       }
       const partner=activeCalls.find(call=>call.id!==c.id);
       activeDuoPartnerId=partner?partner.id:(c.duoPartnerId||c.duoCallId||null);
@@ -771,12 +776,15 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     transcript.append(p);
   }else if(isAi){
     p.className='kind-ai';
+    // Label with the persona of the call that produced this turn (stamped
+    // server-side), not whichever persona the panel last displayed.
+    const speakerName=d.persona||(d.profile&&d.profile.name)||personaName;
     if(!instant&&cleanText.length>3){
-      p.innerHTML=`<strong class="transcript-speaker">${esc(personaName)}:</strong> <span class="transcript-body"></span><span class="typing-cursor">▌</span>`;
+      p.innerHTML=`<strong class="transcript-speaker">${esc(speakerName)}:</strong> <span class="transcript-body"></span><span class="typing-cursor">▌</span>`;
       transcript.append(p);
       streamWordsIntoElement(p,cleanText,d.durationMs,nearBottom,transcript);
     }else{
-      p.innerHTML=`<strong class="transcript-speaker">${esc(personaName)}:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
+      p.innerHTML=`<strong class="transcript-speaker">${esc(speakerName)}:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
       transcript.append(p);
     }
   }else{
@@ -914,7 +922,6 @@ function stopKeepAlive(){
 }
 
 function updateAudioHealth(){
-  const el=$('#audio-health');if(!el)return;
   $('#enable-audio').textContent=audioEnabled?'Sound on':'Sound off';$('#enable-audio').setAttribute('aria-checked',String(audioEnabled));
   // Test sound availability (Andrew, Dec 8, 2026): locked while a test
   // is playing (one-shot), and locked during a live call when Sound is
@@ -923,10 +930,6 @@ function updateAudioHealth(){
   const tView=active?callViews.get(active):null;
   const callLive=!!tView&&['in-progress','ringing','Connected'].includes(tView.callStatus||tView.status);
   $('#test-sound').disabled=testSoundPlaying||(audioEnabled&&callLive);
-  if(!audioEnabled){el.textContent='Sound off · transcription still works.';return;}
-  if(!audioContext){el.textContent='Sound on · tap Test sound to allow playback.';return;}
-  if(audioContext.state!=='running'){el.innerHTML='Sound paused by the browser · <span style="text-decoration:underline;cursor:pointer">tap Test sound</span>.';return;}
-  el.textContent=active?(lastAudioAt&&lastScheduledAt?'Receiving call audio · sound enabled.':'Sound enabled · waiting for call audio.'):'Sound enabled · ready for a call.';
 }
 
 async function audioReady({gesture=false}={}){
@@ -958,7 +961,7 @@ async function audioReady({gesture=false}={}){
       for(const track of Object.keys(audioQueue))if(audioQueue[track]?.length)flushAudio(track);
     }
     updateAudioHealth();return audioContext.state==='running';
-  }catch(e){$('#audio-health').textContent='Could not start sound. Tap Test sound to retry.';return false;}
+  }catch(e){return false;}
 }
 let audioRebuilding=false;
 // Hard recovery for a wedged audio graph. iOS can strand an AudioContext in
@@ -1278,7 +1281,7 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
   const track=$(trackSelector);
   if(!track)return;
   let touchActive=false,touchStartX=0,touchStartY=0,touchStartTime=0,startScrollLeft=0,startSlotIndex=-1,gestureLockSlot=null,scrollTimer=null;
-  let wheelAccum=0,wheelDir=0,wheelIdleTimer=null,wheelCooldownUntil=0,animatingUntil=0;
+  let wheelAccum=0,wheelAccumY=0,wheelLastAt=0,wheelStepped=false,animatingUntil=0;
   const getSlots=()=>[...track.querySelectorAll('.wagon-card')];
   const findNearestSlot=(slots,centerX)=>{
     let bestIdx=-1,bestDist=Infinity;
@@ -1340,7 +1343,16 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
   track.addEventListener('wheel',e=>{
     const slots=getSlots();
     if(slots.length<=1)return;
-    const ax=Math.abs(e.deltaX),ay=Math.abs(e.deltaY);
+    const now=performance.now();
+    // Gesture segmentation (Andrew's retest, Dec 8, 2026): wheel events are
+    // grouped into gestures separated by quiet gaps (>220ms). A gesture may
+    // step the carousel at most ONCE, however long or strong it is -- the
+    // old fixed 650ms cooldown let a long swipe re-arm mid-gesture and fly
+    // several cards, while short swipes sometimes never registered at all.
+    if(now-wheelLastAt>220){wheelAccum=0;wheelAccumY=0;wheelStepped=false;}
+    wheelLastAt=now;
+    wheelAccum+=e.deltaX;wheelAccumY+=e.deltaY;
+    const ax=Math.abs(wheelAccum),ay=Math.abs(wheelAccumY);
     if(Math.max(ax,ay)<2)return;
     // Vertical-dominant gestures belong to the page: scrolling up and down
     // over the cases scrolls the page, and must never slide the carousel
@@ -1351,23 +1363,10 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     // mixed-axis trackpad events scroll natively is what used to fling
     // it several cards at once.
     e.preventDefault();
-    const now=performance.now();
-    // Hard cooldown after a step: momentum events are dropped wholesale for
-    // a fixed window that trailing events cannot extend. (The old idle-reset
-    // design re-armed under load: events arriving slower than the reset
-    // interval turned one swipe into many steps, and a never-quiet gesture
-    // read as a permanent scroll lock.)
-    if(now<wheelCooldownUntil)return;
-    const d=e.deltaX,dir=Math.sign(d);
-    if(!dir)return;
-    if(wheelDir&&dir!==wheelDir)wheelAccum=0;
-    wheelDir=dir;wheelAccum+=d;
-    clearTimeout(wheelIdleTimer);
-    wheelIdleTimer=setTimeout(()=>{wheelAccum=0;wheelDir=0;},200);
-    if(Math.abs(wheelAccum)>=30){
-      wheelAccum=0;wheelDir=0;
-      wheelCooldownUntil=now+650;
-      stepCarousel(dir,slots);
+    if(wheelStepped)return;
+    if(ax>=40){
+      wheelStepped=true;
+      stepCarousel(Math.sign(wheelAccum),slots);
     }
   },{passive:false});
   track.addEventListener('touchstart',e=>{
@@ -1817,7 +1816,6 @@ if(wakeBtn)wakeBtn.onclick=()=>{if(wakeLock&&!wakeLock.released){wakeLockWanted=
 ['click','touchstart','touchend','pointerdown'].forEach(ev=>window.addEventListener(ev,()=>{
   if(audioEnabled&&(!audioContext||audioContext.state!=='running'))void recoverMonitorAudio();
 },{passive:true}));
-$('#audio-health')?.addEventListener('click',()=>{if(audioEnabled&&audioContext?.state!=='running')void recoverMonitorAudio();});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();if(wakeLockWanted)void requestWakeLock();void refresh();}});
 window.addEventListener('pageshow',()=>{if(audioEnabled)void audioReady({gesture:true});recoverMonitorSocket();void refresh();});
 window.addEventListener('focus',()=>{void refresh();});

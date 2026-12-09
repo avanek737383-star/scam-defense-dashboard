@@ -68,9 +68,13 @@ function broadcast(callId,event){
    c.monitorAudio?.clear();
  }
  if(c&&event.type!=='audio'){
-   if(event.type==='transcript'){c.transcript??=[];c.transcript.push({at:new Date().toISOString(),role:event.role,text:event.text,...(event.kind?{kind:event.kind}:{})});}
+   if(event.type==='transcript'){c.transcript??=[];c.transcript.push({at:new Date().toISOString(),role:event.role,text:event.text,...(event.kind?{kind:event.kind}:{}),...(c.profile?.name?{persona:c.profile.name}:{})});}
    if(event.type==='status')c.activity=['queued','initiated','ringing','in-progress','completed','failed','busy','no-answer','canceled'].includes(event.status)?'':event.status;
    c.revision=(c.revision||0)+1;event={...callSnapshot(c),...event,callStatus:c.status,revision:c.revision};
+   // Stamp transcript turns with the persona of the call that produced
+   // them, so the client labels each turn with its own call's persona
+   // instead of whichever persona the panel last displayed.
+   if(event.type==='transcript'&&c.profile?.name)event.persona=c.profile.name;
  }
  sendMonitors(callId,event);
 }

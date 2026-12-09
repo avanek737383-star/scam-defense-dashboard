@@ -168,7 +168,7 @@ test(`${engine}: circular mobile swipes, save selection, undo, zoom, connected s
     let peak=0;
     for(let i=0;i<8;i++){await wait(70);peak=Math.max(peak,await page.evaluate(()=>{const data=new Float32Array(monitorAnalyser.fftSize);monitorAnalyser.getFloatTimeDomainData(data);return Math.max(...data.map(Math.abs));}));}
     assert.ok(peak>.01,'Call audio must reach the live monitor output graph');
-    assert.match(await page.locator('#audio-health').textContent(),/Receiving call audio/);
+    assert.equal(await page.locator('#audio-health').count(),0,'The redundant audio status line stays removed (Andrew, Dec 8, 2026)');
 
     await page.locator('#enable-audio').click();
     assert.equal(await page.locator('#enable-audio').textContent(),'Sound off');

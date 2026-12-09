@@ -39,7 +39,7 @@ test(`${engine}: real monitor WebSocket delivers synthesized speech to browser a
   assert.ok(peak>.005,'Real WebSocket speech must produce a non-silent Web Audio signal');
   assert.match(await page.locator('#call-status').textContent(),/Connected/);
   assert.match(await page.locator('#transcript').textContent(),/prize/);
-  assert.match(await page.locator('#audio-health').textContent(),/Receiving call audio/);
+  assert.equal(await page.locator('#audio-health').count(),0,'The redundant audio status line stays removed (Andrew, Dec 8, 2026)');
   assert.deepEqual(errors,[]);
   await page.locator('#stop').click();await page.waitForFunction(()=>active===null);
   await context.close();
