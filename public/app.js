@@ -444,7 +444,7 @@ function showCallState(c){
   if(next.profile){
     personaName=next.profile.name;
     const charEl=$('#character-label');
-    if(charEl)charEl.textContent=`${next.profile.name} · ${next.profile.voice}`;
+    if(charEl)charEl.textContent=`${next.profile.name} · ${String(next.profile.voice).replace(/\(([A-Za-z ]+) \(([A-Za-z ]+)\)\)/, '($2)')}`;
   }
   const status=next.callStatus||next.status;
   const isMailboxFull=/\bmailbox\s+is\s+full\b/i.test(next.reason||'')||/\bremote mailbox is full\b/i.test(next.reason||'');

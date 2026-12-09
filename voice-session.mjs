@@ -4,7 +4,7 @@ export class VoiceSession {
   constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=12000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
     Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
     this.detector=new EndpointDetector({silenceMs});
-    this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;
+    this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
     this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
@@ -63,7 +63,7 @@ export class VoiceSession {
     // Something is still in flight - our greeting, a recognition, or the far
     // side mid-utterance. Never pre-empt it: re-check shortly, inside a hard
     // cap so a pathological session cannot defer forever.
-    if(this.playing||this.busy||this.pending||this.detector.talking){
+    if(this.playing||this.busy||this.pending||this.pendingQueue.length||this.detector.talking){
       if(Date.now()-this.connectedAt<30000){this.silenceFallbackTimer=setTimeout(()=>this.checkSilenceFallback(),1200);this.silenceFallbackTimer.unref?.();}
       return;
     }
@@ -80,7 +80,7 @@ export class VoiceSession {
       // A fast carrier announcement (e.g. "mailbox is full") may already be
       // mid-transcription: never greet over it. Wait for the first turn to be
       // classified before speaking (hard cap so we never sit silent forever).
-      if(this.everVoiced&&!this.firstTurnResolved&&(this.detector.talking||this.pending||this.busy)&&Date.now()-this.firstVoiceAt<(this.detector.talking?30000:12000)){this.startGreeting(text,1200);return;}
+      if(this.everVoiced&&!this.firstTurnResolved&&(this.detector.talking||this.pending||this.pendingQueue.length||this.busy)&&Date.now()-this.firstVoiceAt<(this.detector.talking?30000:12000)){this.startGreeting(text,1200);return;}
       // Ringback/dial tones in the last moments mean the line has not really
       // been answered yet; greet into a live line, not into tones.
       if(this.lastToneAt&&Date.now()-this.lastToneAt<2500){this.startGreeting(text,1200);return;}
@@ -98,7 +98,7 @@ export class VoiceSession {
   }
   setMode(mode) {
     if(!['ai','paused','human'].includes(mode))throw new Error('Invalid mode');
-    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.pending=null;this.detector.reset();this.emit('mode',{mode});
+    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
     if(mode==='ai')this.armIdle();else this.resetCallerSilence();
   }
   async greet(text=GREETING,{followup=false}={}) {
@@ -106,7 +106,7 @@ export class VoiceSession {
     const controller=new AbortController();this.controller=controller;this.busy=true;this.greetingPreparing=true;this.pauseCallerSilence();
     try { await this.speak(text,this.epoch,controller.signal,{greeting:true}); }
     catch(e) { if(e.name!=='AbortError')this.onError(e); }
-    finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
+    finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pendingQueue.length)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
   }
   async speakDirect(text) {
     clearTimeout(this.greetingTimer);
@@ -126,7 +126,7 @@ export class VoiceSession {
     } finally {
       this.busy=false;this.maybeFireBeepVoicemail();
       if(this.controller===controller)this.controller=null;
-      if(this.pending)void this.drain();
+      if(this.pendingQueue.length)void this.drain();
       else if(!this.playing)this.armIdle();
     }
   }
@@ -140,7 +140,7 @@ export class VoiceSession {
   }
   // Fire the latched beep the moment the session is free to act on it.
   maybeFireBeepVoicemail(){
-    if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.mode!=='ai'||this.finishing||this.closed)return;
+    if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.pendingQueue.length||this.mode!=='ai'||this.finishing||this.closed)return;
     // Flush the greeting tail before firing (Andrew, Dec 8, 2026): the rest
     // of the greeting -- the name, "at the tone, please record your
     // message" -- can still be buffered in the recognizer when the beep
@@ -151,8 +151,8 @@ export class VoiceSession {
     // then. The mailbox keeps recording throughout, so the message
     // still lands.
     const tail=this.detector.flush();
-    if(tail&&!this.pending)this.pending=tail;
-    if(this.pending){void this.drain();return;}
+    if(tail)this.pendingQueue.push(tail);
+    if(this.pendingQueue.length){void this.drain();return;}
     this.beepVoicemailFired=true;this.beepLatched=false;this.setMode('paused');
     this.emit('transcript',{role:'caller',kind:'voicemail',text:'A voicemail beep was heard after the prompt; leaving the message after the beep.'});
     this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
@@ -223,7 +223,7 @@ export class VoiceSession {
     }else this.frames=0;
     if(tone)return;
     const {utterance}=this.detector.feed(bytes);
-    if(utterance){this.pending=utterance;void this.drain();}
+    if(utterance){this.pendingQueue.push(utterance);void this.drain();}
     else if(this.detector.talking&&voiced&&this.detector.silence===0)this.breathPlayed=false;
     // A breath the moment the caller pauses (~350 ms in), before endpointing,
     // transcription, or generation: the line never sounds empty while we think.
@@ -234,9 +234,9 @@ export class VoiceSession {
     }
   }
   async drain() {
-    if(this.busy||this.playing||!this.pending||this.closed||this.mode!=='ai'||this.finishing)return;
+    if(this.busy||this.playing||!this.pendingQueue.length||this.closed||this.mode!=='ai'||this.finishing)return;
     this.cancelIdle();this.pauseCallerSilence();this.busy=true;
-    const input=this.pending;this.pending=null;const epoch=this.epoch,controller=new AbortController();this.controller=controller;
+    const input=this.pendingQueue.shift();const epoch=this.epoch,controller=new AbortController();this.controller=controller;
     let cueTimer,cuePromise;
     try {
       // Ringback/dial-tone cadence that slips past the per-frame tone check
@@ -254,7 +254,14 @@ export class VoiceSession {
         return;
       }
       const displayText=formatSpokenDigits(text);this.transcribing=false;
-      if(this.epoch!==epoch||this.mode!=='ai')return;
+      if(this.epoch!==epoch)return;
+      if(this.mode!=='ai'){
+        // A greeting segment that finishes transcribing after the voicemail
+        // flow already paused the session still belongs in the transcript:
+        // post it as a voicemail row instead of dropping it (Andrew, Dec 8).
+        if(!this.conversed&&text&&String(text).trim().length>=3)this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs:Math.round(input.length/8)});
+        return;
+      }
       const durationMs=Math.round(input.length/8);
       if(!text||clean.length<3||(this.history.length===0&&['you','the','um','uh','a','to'].includes(clean))){
         this.emit('transcript',{role:'caller',kind:'unclear',text:'No clear words recognized. This may be noise or speech the configured recognizer could not transcribe.',durationMs});
@@ -359,7 +366,7 @@ export class VoiceSession {
       }
     }finally{
       clearTimeout(cueTimer);this.firstTurnResolved=true;this.busy=false;this.transcribing=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;
-      if(this.pending)void this.drain();else if(!this.playing)this.armIdle();
+      if(this.pendingQueue.length)void this.drain();else if(!this.playing)this.armIdle();
     }
   }
   async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false}={}) {
@@ -404,7 +411,7 @@ export class VoiceSession {
       void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
     }else{
       this.emit('status',{status:this.busy?'Thinking':'Listening'});
-      if(this.pending)void this.drain();else this.armIdle();
+      if(this.pendingQueue.length)void this.drain();else this.armIdle();
     }
   }
   operatorAudio(bytes) { if(this.mode==='human'&&!this.closed){this.send({event:'media',media:{payload:bytes.toString('base64')}});this.emit('audio',{track:'operator',payload:bytes.toString('base64')});} }
