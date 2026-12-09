@@ -71,6 +71,7 @@ cleanup() {
   (( cleaned )) && return 0
   cleaned=1
   trap '' INT TERM
+  stty echo 2>/dev/null  # restore echo in case a signal landed mid-reo-watch
   echo '\nShutting down dashboard and active calls…'
   if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
     kill -TERM "$server_pid" 2>/dev/null || true
@@ -156,12 +157,13 @@ open_in_safari_tab "$PAGE_URL"
 # down through the cleanup trap above.
 ( while kill -0 "$server_pid" 2>/dev/null; do sleep 1; done; kill -HUP $$ 2>/dev/null ) &
 reo_watchdog=$!
+stty -echo 2>/dev/null  # traceless reo (Andrew, Dec 8, 2026): keys are detected, never displayed
 echo 'Just type reo here anytime to re-open the page tab — no Enter needed.'
 reo_p1=''
 reo_p2=''
 while kill -0 "$server_pid" 2>/dev/null; do
   reo_ch=''
-  if read -k 1 reo_ch; then
+  if read -s -k 1 reo_ch; then
     reo_cand="${reo_p2}${reo_p1}${reo_ch}"
     if [[ "$reo_cand" == [rR][eE][oO] ]]; then
       open_in_safari_tab "$PAGE_URL"
@@ -175,5 +177,6 @@ while kill -0 "$server_pid" 2>/dev/null; do
     break
   fi
 done
+stty echo 2>/dev/null
 kill "$reo_watchdog" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
