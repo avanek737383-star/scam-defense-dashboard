@@ -36,9 +36,30 @@ LOCK="$PROJECT_DIR/data/terminal-session.lock"
 cd "$PROJECT_DIR"
 mkdir -p data
 if ! mkdir "$LOCK" 2>/dev/null; then
-  echo 'A dashboard session is already running or starting. Use its Terminal window.'
-  echo 'If the previous session crashed, use the Stop app once before restarting.'
-  exit 0
+  # A leftover lock whose recorded PIDs are both dead is stale — the
+  # previous session died without cleanup (crash, Finder hang, reboot).
+  # Clear it and retry once instead of refusing to start. (Dec 8, 2026:
+  # a lock from before a reboot blocked relaunch even though nothing
+  # was running.)
+  stale=1
+  for pf in "$LOCK/launcher.pid" "$LOCK/server.pid"; do
+    if [[ -f "$pf" ]]; then
+      p="$(cat "$pf" 2>/dev/null)"
+      if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then stale=0; fi
+    fi
+  done
+  if (( stale )); then
+    echo 'Found a stale session lock from a previous session that did not shut down cleanly. Clearing it.'
+    rm -rf "$LOCK"
+    if ! mkdir "$LOCK" 2>/dev/null; then
+      echo 'A dashboard session is already running or starting. Use its Terminal window.'
+      exit 0
+    fi
+  else
+    echo 'A dashboard session is already running or starting. Use its Terminal window.'
+    echo 'If the previous session crashed, use the Stop app once before restarting.'
+    exit 0
+  fi
 fi
 print -r -- "$$" > "$LOCK/launcher.pid"
 server_pid=''
