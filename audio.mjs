@@ -267,6 +267,9 @@ export class EndpointDetector {
     const requiredSilence=this.speech>=2500?Math.min(this.silenceMs,600):this.silenceMs;
     if(this.silence>=requiredSilence || this.total>=this.maxMs){const utterance=this.speech>=200?Buffer.concat(this.chunks):null;this.reset();return {voiced,utterance,energy:Math.sqrt(energy/Math.max(1,pcm.length))};}return {voiced,energy:Math.sqrt(energy/Math.max(1,pcm.length))};
   }
+  // Return any buffered in-progress utterance without waiting for an
+  // endpoint (used to flush the greeting tail when the beep fires).
+  flush(){const utterance=this.speech>=200?Buffer.concat(this.chunks):null;this.reset();return utterance;}
 }
 // A soft inhale: band-limited noise with a swell envelope, generated in-process
 // so it can play instantly (no synthesis latency). Used between sentences inside

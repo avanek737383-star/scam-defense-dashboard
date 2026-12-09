@@ -141,6 +141,18 @@ export class VoiceSession {
   // Fire the latched beep the moment the session is free to act on it.
   maybeFireBeepVoicemail(){
     if(!this.beepLatched||this.beepVoicemailFired||this.conversed||this.playing||this.busy||this.mode!=='ai'||this.finishing||this.closed)return;
+    // Flush the greeting tail before firing (Andrew, Dec 8, 2026): the rest
+    // of the greeting -- the name, "at the tone, please record your
+    // message" -- can still be buffered in the recognizer when the beep
+    // sounds. Firing immediately stranded it: the mode change stops the
+    // audio feed, so the pending tail was never transcribed and the
+    // record kept only the greeting's first fragment. Transcribe what is
+    // buffered first; drain()'s finally re-calls this and the beep fires
+    // then. The mailbox keeps recording throughout, so the message
+    // still lands.
+    const tail=this.detector.flush();
+    if(tail&&!this.pending)this.pending=tail;
+    if(this.pending){void this.drain();return;}
     this.beepVoicemailFired=true;this.beepLatched=false;this.setMode('paused');
     this.emit('transcript',{role:'caller',kind:'voicemail',text:'A voicemail beep was heard after the prompt; leaving the message after the beep.'});
     this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
