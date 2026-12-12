@@ -325,3 +325,26 @@ test('silence fallback never fires once a caller turn is transcribed',async()=>{
   assert.equal(v.mode,'ai');
   v.close();
 });
+test('voicemail capture keeps queued greeting segments and transcribes them gradually (Dec 11)',async()=>{
+  const events=[];let n=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onVoicemail:async()=>{},
+    stt:async()=>['Please leave a message after the tone.','To send a numeric page, press five.','When you are finished, hang up.'][n++]||'extra segment here',
+    llm:async()=>{throw new Error('Must not converse with voicemail');},tts:async()=>spoken});
+  // First segment classifies as voicemail while two more are already queued:
+  // the old setMode('paused') wiped the queue, losing the greeting tail.
+  v.pendingQueue=[spoken,spoken,spoken];
+  await v.drain();
+  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length<3;i++)await tick();
+  const rows=events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').map(e=>e.text);
+  assert.equal(rows.length,3,'every queued greeting segment survives classification');
+  assert.match(rows[1],/numeric page/);
+  assert.equal(v.mode,'paused');assert.equal(v.voicemailCapture,true);
+  assert.equal(v.detector.maxMs,4500,'greeting endpoints in short segments, not one 12s clump');
+  // Speech arriving during capture (prompt still talking) is captured too.
+  for(let i=0;i<30;i++)v.receive(spoken);
+  for(let i=0;i<80;i++)v.receive(silence);
+  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length<4;i++)await tick();
+  assert.equal(events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length,4);
+  v.stopVoicemailCapture();assert.equal(v.voicemailCapture,false);assert.equal(v.detector.maxMs,12000);
+  v.close();
+});

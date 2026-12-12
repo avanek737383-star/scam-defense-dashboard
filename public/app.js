@@ -728,7 +728,7 @@ function tickAiCaptions(){
   const cap=aiCaptionQueue[0];
   if(!cap){clearInterval(aiCaptionTimer);aiCaptionTimer=null;return;}
   let progress=0;
-  if(cap.startByte!==null&&cap.bytesTotal>0)progress=(aiAudibleBytes()-cap.startByte)/cap.bytesTotal;
+  if(cap.startByte!==null&&cap.bytesTotal>0){const leadBytes=7200;progress=(aiAudibleBytes()-cap.startByte-leadBytes)/Math.max(1,cap.bytesTotal-leadBytes);}
   else if(Date.now()-cap.enqueuedAt>600)progress=(Date.now()-cap.enqueuedAt)/cap.durationMs;
   progress=Math.max(0,Math.min(1,progress));
   const words=cap.fullText.split(/\s+/);
@@ -1179,10 +1179,14 @@ function flushAudio(track){
   let t=playTimes[track]||0;
   if(t<now){
     t=now+0.045;
-  }else if(t>now+3){
+  }else if(track!=='ai'&&t>now+3){
     // The schedule drifted far ahead (a long stall). Drop this track's
     // not-yet-started buffers and resync; restarting on top of them used to
-    // play the next segment over the previous segment's tail.
+    // play the next segment over the previous segment's tail. AI speech is
+    // exempt (Andrew, Dec 11, 2026): a whole persona line is sent at once,
+    // so its schedule legitimately runs seconds ahead -- dropping those
+    // buffers truncated the monitor audio mid-line and threw the captions
+    // (paced off the same schedule) out of sync with what was heard.
     for(const n of [...nodes]){if(n.track===track&&n.__startAt>now+0.05){try{n.stop();}catch{}nodes.delete(n);}}
     t=now+0.045;
   }

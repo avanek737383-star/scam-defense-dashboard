@@ -7,7 +7,7 @@ export class VoiceSession {
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
-    this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
+    this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
     this.everVoiced=false;this.firstVoiceAt=0;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.armSilenceFallback();
   }
@@ -98,8 +98,28 @@ export class VoiceSession {
   }
   setMode(mode) {
     if(!['ai','paused','human'].includes(mode))throw new Error('Invalid mode');
-    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
+    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.voicemailCapture=false;this.detector.maxMs=12000;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
     if(mode==='ai')this.armIdle();else this.resetCallerSilence();
+  }
+  // Voicemail capture (Andrew, Dec 11, 2026): classifying the greeting used
+  // to setMode('paused'), which wiped the pending queue and reset the
+  // recognizer -- greeting segments still queued or buffered vanished, so
+  // the transcript kept only part of the prompt and arrived in one clump.
+  // Capture mode pauses conversation WITHOUT discarding anything: the
+  // greeting keeps endpointing in short segments and transcribing in
+  // order while the beep gate waits, so rows appear gradually as the
+  // prompt is spoken. Conversation/LLM/DTMF never run on captured rows.
+  enterVoicemailCapture(){
+    if(this.closed)return;
+    clearTimeout(this.greetingTimer);this.cancelIdle();this.resetCallerSilence();
+    this.mode='paused';this.voicemailCapture=true;this.captureBeepFlushed=false;
+    this.detector.maxMs=4500;
+    this.emit('mode',{mode:'paused'});
+    if(this.pendingQueue.length||this.pending)void this.drain();
+  }
+  stopVoicemailCapture(){
+    this.voicemailCapture=false;this.detector.maxMs=12000;
+    this.pending=null;this.pendingQueue=[];this.detector.reset();
   }
   async greet(text=GREETING,{followup=false}={}) {
     if(this.closed||this.mode!=='ai'||this.busy||this.playing||this.detector.talking||this.frames>0||(!followup&&(this.heardSpeech||this.history.length)))return;
@@ -161,6 +181,20 @@ export class VoiceSession {
   receive(bytes) {
     if(this.closed)return;
     this.emit('audio',{track:'caller',payload:bytes.toString('base64')});
+    if(this.voicemailCapture&&!this.finishing){
+      if(detectBeep(bytes)){
+        this.beepHeardMs+=bytes.length/8;this.lastBeepAt=Date.now();
+        if(this.beepHeardMs>=160)this.beepLatched=true;
+        // Flush the greeting tail ahead of the beep so it transcribes too.
+        if(this.beepLatched&&!this.captureBeepFlushed){this.captureBeepFlushed=true;const tail=this.detector.flush();if(tail){this.pendingQueue.push(tail);void this.drain();}}
+        return;
+      }
+      if(Date.now()-this.lastBeepAt>300){this.beepHeardMs=0;this.captureBeepFlushed=false;}
+      if(detectTelephonyTone(bytes))return;
+      const {utterance}=this.detector.feed(bytes);
+      if(utterance){this.pendingQueue.push(utterance);void this.drain();}
+      return;
+    }
     if(this.mode!=='ai'||this.finishing)return;
     const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;
     const energy=Math.sqrt(sum/Math.max(1,pcm.length));
@@ -234,7 +268,7 @@ export class VoiceSession {
     }
   }
   async drain() {
-    if(this.busy||this.playing||(!this.pendingQueue.length&&!this.pending)||this.closed||this.mode!=='ai'||this.finishing)return;
+    if(this.busy||this.playing||(!this.pendingQueue.length&&!this.pending)||this.closed||(this.mode!=='ai'&&!this.voicemailCapture)||this.finishing)return;
     this.cancelIdle();this.pauseCallerSilence();this.busy=true;
     if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
     const input=this.pendingQueue.shift();const epoch=this.epoch,controller=new AbortController();this.controller=controller;
@@ -305,7 +339,7 @@ export class VoiceSession {
       }
       // Voicemail and full-mailbox prompts must take precedence over menu digits.
       if(isVoicemailGreeting(text)||isPersonalVoicemailGreeting(text)||isVoicemailGreeting(opening)||isPersonalVoicemailGreeting(opening)){
-        this.setMode('paused');this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
+        this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
         await this.onVoicemail(opening,{requireBeep:true});return;
       }
       // A "press N" menu in a call whose opening already smells like
@@ -313,7 +347,7 @@ export class VoiceSession {
       // menu: per Andrew's rule the menu is ignored and the message is left
       // after the beep - the digit is NOT pressed.
       if(!this.conversed&&detectIvrMenu(text)&&(this.carrierSuspect||/callback|leave a (?:message|callback)|mailbox|voice ?mail/i.test(opening))){
-        this.setMode('paused');this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});await this.onVoicemail(opening,{requireBeep:true});return;
+        this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});await this.onVoicemail(opening,{requireBeep:true});return;
       }
       const ivrDigit=detectIvrMenu(text);
       if(ivrDigit&&this.ivrPresses<6&&(!this.history.some(m=>m.role==='user')||isIvrMenuText(text))){

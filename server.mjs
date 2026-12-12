@@ -267,6 +267,7 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
  }
  if(c.voicemailActive||c.voicemailCompleted)return;
  c.voicemailActive=true;
+ c.voice?.enterVoicemailCapture?.();
  audit(viaSilenceFallback?'VOICEMAIL_SILENCE_FALLBACK':'VOICEMAIL_DETECTED',viaSilenceFallback?'No far-side speech was transcribed after the answer; leaving the message as a suspected mailbox':'Waiting for a sustained beep or prompt silence');
  broadcast(c.id,{type:'status',status:viaSilenceFallback?'No greeting heard; leaving a voicemail message…':'Voicemail detected; waiting for prompt to finish…'});
  c.voicemailGate.resetQuiet();
@@ -298,7 +299,19 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
      else await finish('Voicemail greeting did not finish; no message left');
      return;
    }
+   // Settle after the beep (Andrew, Dec 11, 2026): the message started
+   // 1-2s early -- the gate opened 250ms after the beep ended, before the
+   // mailbox was really recording. Wait a full 1.5s of quiet first; if
+   // the prompt resumes talking during the settle, go back to waiting
+   // instead of talking over it. Greeting capture keeps transcribing
+   // throughout.
+   c.voicemailGate.resetSpeech();
+   const settleUntil=Date.now()+1500;
+   while(Date.now()<settleUntil&&c.voicemailActive&&!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN)await new Promise(r=>setTimeout(r,100));
+   if(c.ended||c.ending||ws.readyState!==WebSocket.OPEN||!c.voice||c.voice.closed||!c.voicemailActive)return;
+   if(c.voicemailGate.speechMs>=400){c.voicemailGate.resetQuiet();continue;}
    try{
+     c.voice.stopVoicemailCapture?.();
      c.voicemailCompleted=true;
      c.voicemailActive=false;
      c.voicemailGate.resetSpeech();
