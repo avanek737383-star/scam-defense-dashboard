@@ -49,7 +49,9 @@ ssh -T "$REMOTE_HOST" bash <<EOF
 set -euo pipefail
 cd "$REMOTE_REPO"
 git fetch --quiet origin master
-WT_DIR="/tmp/portfolio-sync-scam"
+# Worktree under remote home, NEVER /tmp: NUC /tmp is a 1.9GB tmpfs
+# that fills up and kills the checkout (Dec 12, 2026 BP sync failure).
+WT_DIR="/home/avanek/.portfolio-sync-scam-wt"
 git worktree remove --force "\$WT_DIR" >/dev/null 2>&1 || rm -rf "\$WT_DIR"
 git worktree prune >/dev/null 2>&1 || true
 cleanup() { git -C "$REMOTE_REPO" worktree remove --force "\$WT_DIR" >/dev/null 2>&1 || true; }
