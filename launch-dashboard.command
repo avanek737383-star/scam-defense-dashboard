@@ -1,6 +1,8 @@
 #!/bin/zsh
 
 # Open a service page as a TAB in Safari's current window (not a new window).
+# Manual use only (the reo keystroke below): startup no longer auto-opens
+# Safari (Andrew, Dec 11, 2026) — it just prints the address.
 # If Safari has no window open, a new window is created for the page.
 # Falls back to plain `open` if the AppleScript route fails.
 open_in_safari_tab() {
@@ -196,7 +198,10 @@ PAGE_URL="http://127.0.0.1:8787/"
 if [[ -n "$TS_HOST" ]]; then
   PAGE_URL="https://$TS_HOST:10000/"
 fi
-open_in_safari_tab "$PAGE_URL"
+# No auto-open (Andrew, Dec 11, 2026): print the address and let him
+# open it himself. Typing reo (below) still opens a Safari tab on demand.
+echo "Dashboard address: $PAGE_URL"
+echo 'Not opening Safari automatically.'
 # "reo" keystroke watcher (replaces the bare wait): type r-e-o — any case,
 # no Enter — in this tab to re-open the dashboard tab. The server keeps
 # running. Ctrl+C, stdin EOF, or the server exiting still shut everything
@@ -204,7 +209,7 @@ open_in_safari_tab "$PAGE_URL"
 ( while kill -0 "$server_pid" 2>/dev/null; do sleep 1; done; kill -HUP $$ 2>/dev/null ) &
 reo_watchdog=$!
 stty -echo 2>/dev/null  # traceless reo (Andrew, Dec 8, 2026): keys are detected, never displayed
-echo 'Just type reo here anytime to re-open the page tab — no Enter needed.'
+echo 'Just type reo here anytime to open the page tab in Safari — no Enter needed.'
 reo_p1=''
 reo_p2=''
 while kill -0 "$server_pid" 2>/dev/null; do
