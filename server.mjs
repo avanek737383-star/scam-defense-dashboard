@@ -11,7 +11,7 @@ import {applyCarrierStatus} from './call-state.mjs';
 import {purgeCaseRecord,detectObservedPitch} from './case-notes.mjs';
 import {availableVoiceProfiles,createCallProfile,contextError,getCallbackMessage} from './call-profile.mjs';
 import {PacedMonitorAudio} from './monitor-audio.mjs';
-import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber} from './audio.mjs';
+import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber,isFullMailboxText} from './audio.mjs';
 import {runImageOcr,extractCaseFromOcr} from './case-ocr.mjs';
 export {normalizePhoneNumber};
 const root=fileURLToPath(new URL('.',import.meta.url)),dataDir=process.env.DATA_DIR||join(root,'data');
@@ -94,7 +94,13 @@ function broadcast(callId,event){
    c.monitorAudio?.clear();
  }
  if(c&&event.type!=='audio'){
-   if(event.type==='transcript'){c.transcript??=[];c.transcript.push({at:new Date().toISOString(),role:event.role,text:event.text,...(event.kind?{kind:event.kind}:{}),...(c.profile?.name?{persona:c.profile.name}:{})});}
+   if(event.type==='transcript'){c.transcript??=[];c.transcript.push({at:new Date().toISOString(),role:event.role,text:event.text,...(event.kind?{kind:event.kind}:{}),...(c.profile?.name?{persona:c.profile.name}:{})});
+     // A full-mailbox segment can finish transcribing after the call (and
+     // its queue-advance check) already ended. Cancel the remaining queue
+     // the moment it lands instead of launching more calls at a full box
+     // (Andrew, Dec 12, 2026).
+     if(event.role==='caller'&&hasFullMailboxText(joinedTranscriptText(c))&&(serverQueue.active||serverQueue.timer)){cancelServerQueue('Remote mailbox is full');purgeFullMailboxCase(c.caseId,'Remote mailbox full');}
+   }
    if(event.type==='status')c.activity=['queued','initiated','ringing','in-progress','completed','failed','busy','no-answer','canceled'].includes(event.status)?'':event.status;
    c.revision=(c.revision||0)+1;event={...callSnapshot(c),...event,callStatus:c.status,revision:c.revision};
    // Stamp transcript turns with the persona of the call that produced
@@ -175,7 +181,7 @@ async function startCallFlow(item,{directVoicemail=false,fromNumber=null}={}){
 }
 
 const joinedTranscriptText=c=>(c?.transcript||[]).map(t=>t.text||'').join(' ');
-function hasFullMailboxText(value){const s=String(value||'');return /\bmailbox\s+is\s+full\b/i.test(s)||(/\bmailbox\b/i.test(s)&&/\bfull\b/i.test(s));}
+function hasFullMailboxText(value){return isFullMailboxText(value);}
 function purgeFullMailboxCase(caseId, reason='Remote mailbox is full') {
   if(!caseId) return;
   if(serverQueue.caseId===caseId)cancelServerQueue('Remote mailbox is full');
@@ -204,6 +210,9 @@ function checkQueueAdvance(endedCall){
   serverQueue.timer=setTimeout(async()=>{
     serverQueue.timer=null;
     if(!serverQueue.active||serverQueue.remaining<=0)return;
+    // Recheck at launch time: a full-mailbox segment may have landed during
+    // the 2.5s wait, after the ended-call check already passed.
+    if([...calls.values()].some(c=>c.caseId===serverQueue.caseId&&hasFullMailboxText(joinedTranscriptText(c)))){cancelServerQueue('Remote mailbox is full');purgeFullMailboxCase(serverQueue.caseId,'Remote mailbox full');return;}
     const targetCase=store.cases.find(x=>x.id===serverQueue.caseId);
     if(!targetCase){cancelServerQueue('Target case not found');return;}
     try{

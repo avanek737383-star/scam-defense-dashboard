@@ -83,6 +83,17 @@ export function isVoicemailGreeting(text){
   if(!text)return false;
   return /\b(?:leave|record)\s+(?:(?:a|your)\s+)?(?:detailed\s+|brief\s+|short\s+|quick\s+)?message\b|\bleave\s+(?:your\s+)?name\b|\b(?:did not|didn't)\s+(?:get|receive)\s+(?:your\s+)?message\b|\b(?:not available|unavailable|cannot take|can't take|unable to take|is not accepting)\b|\byou(?: have|'ve) reached\b|\b(?:reached|welcome to)\b.{0,50}\b(?:voicemail|voice mail|wireless customer|subscriber|automated voice|claims department|claims office|prize claims|winner services)\b|\b(?:at|after)\s+the\s+(?:tone|beep)\b|\bforwarded\s+to\s+(?:an?\s+)?(?:automatic|automated)?\s*(?:voice\s+)?(?:mail|message|messaging|system)\b|\bmailbox\s+is\s+full\b|\bplease\s+try\s+your\s+call\s+again\s+later\b|\bto\s+(?:leave\s+a\s+(?:callback|message|numeric|page)|send\s+an?\s+sms)\b|^\s*(?:\d\s*){4,}\.?\s*$/i.test(text);
 }
+// Mailbox-full announcements (Andrew, Dec 12, 2026): carriers phrase this
+// several ways and Whisper splits it across greeting segments, so match the
+// variants, not just the exact "mailbox is full".
+export function isFullMailboxText(text){
+  const t=String(text||'').replace(/\s+/g,' ');
+  return /\b(?:voice\s*)?mail\s*box\b[^.]{0,48}\bfull\b/i.test(t)
+    || /\bfull\b[^.]{0,24}\b(?:voice\s*)?mail\s*box\b/i.test(t)
+    || /\b(?:voice\s*)?mail\s*box\b[^.]{0,48}\b(?:cannot|can not|can't|unable to|not)\b[^.]{0,24}\baccept\b/i.test(t)
+    || /\bnot accepting (?:any )?(?:more )?messages\b/i.test(t)
+    || /\bcannot accept any more messages\b/i.test(t);
+}
 export function isHoldPrompt(text){if(!text)return false;return /\b(?:please\s+hold|hold\s+(?:on|the\s+line)|stay\s+on\s+the\s+line|hold\s+for\s+(?:our|the\s+next|a)\s+representative|next\s+available\s+(?:representative|agent|operator)|connect\s+you\s+with|transferring\s+you|transfer\s+your\s+call|your\s+call\s+is\s+important\s+to\s+us|all\s+(?:representatives|agents|operators)\s+are\s+(?:currently\s+)?busy|calls\s+are\s+recorded\s+for\s+quality|call\s+may\s+be\s+monitored|one\s+moment\s+please|locat(?:ed|ing)\s+your\s+file)\b/i.test(text);}
 export function isGoodbye(text){return /\b(?:goodbye|good-bye|bye(?: bye)?|have a (?:good|nice|great) (?:day|night|evening))\b/i.test(text);}
 

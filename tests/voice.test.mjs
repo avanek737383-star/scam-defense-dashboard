@@ -109,6 +109,19 @@ test('partial voicemail greetings and full-mailbox menus never trigger a convers
   const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onVoicemail:async text=>{prompt=text;},stt:async()=> 'Sorry. Mailbox is full. Press five to leave a numeric page.',llm:async()=>{throw Error('Must not converse');}});
   v.pending=spoken;await v.drain();assert.match(prompt,/Mailbox is full/);assert.equal(v.mode,'paused');assert.ok(!sent.some(e=>e.event==='media'));v.close();
 });
+test('mailbox-full segment arriving during voicemail capture still fires onVoicemail (Dec 12)',async()=>{
+  // First fragment arms capture; the full announcement is a later segment.
+  // Posting its row without acting left the repeat queue running.
+  const prompts=[];let n=0;
+  const v=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},onVoicemail:async text=>{prompts.push(text);},
+    stt:async()=>['Your call has been forwarded to an automated voice messaging system.','Sorry, the voice mailbox cannot accept any more messages.'][n++]||'extra',
+    llm:async()=>{throw Error('Must not converse');},tts:async()=>spoken});
+  v.pendingQueue=[spoken,spoken];await v.drain();
+  for(let i=0;i<20&&prompts.length<2;i++)await tick();
+  assert.equal(prompts.length,2,'capture segment judged, not just posted');
+  assert.match(prompts[1],/cannot accept any more messages/);
+  v.close();
+});
 test('hold and transfer queue announcements do not trigger model thinking or speech',async()=>{
   assert.ok(isHoldPrompt('Thank you for calling back. Please hold for our next representative.'));
   assert.ok(isHoldPrompt('Please stay on the line while I connect you with the appropriate representative.'));

@@ -1,4 +1,4 @@
-import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits } from './audio.mjs';
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText } from './audio.mjs';
 
 export class VoiceSession {
   constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=12000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
@@ -295,6 +295,13 @@ export class VoiceSession {
         // flow already paused the session still belongs in the transcript:
         // post it as a voicemail row instead of dropping it (Andrew, Dec 8).
         if(!this.conversed&&text&&String(text).trim().length>=3)this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs:Math.round(input.length/8)});
+        // Capture segments must still be judged (Andrew, Dec 12, 2026): the
+        // first greeting fragment arms capture, then a later segment says
+        // the mailbox is full. Posting that row without acting on it left
+        // the repeat queue running against a full box. Judge the joined
+        // capture text so a split announcement still counts.
+        this.captureText=[this.captureText,displayText].filter(Boolean).join(' ');
+        if(!this.conversed&&isFullMailboxText(this.captureText))await this.onVoicemail(this.captureText,{requireBeep:true});
         return;
       }
       const durationMs=Math.round(input.length/8);

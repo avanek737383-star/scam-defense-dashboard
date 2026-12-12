@@ -16,7 +16,7 @@ function savePersistentSettings(){
     localStorage.setItem('scam_direct_vm_v1',JSON.stringify(Object.fromEntries(caseDirectVm)));
   }catch{}
 }
-let repeatQueue={caseId:null,total:1,remaining:0,directVoicemail:false,timer:null};
+let repeatQueue={caseId:null,total:1,remaining:0,directVoicemail:false,duo:false,timer:null};
 let callInMotion=false;
 let activeDuoPartnerId=null,voicemailWaitStart=null;
 // Stable Duo line numbers (Andrew, Dec 12, 2026): the first line placed is 1,
@@ -166,8 +166,9 @@ function updateActiveCaseBar(item){
 function updateQueueUI(queueData){
   if(queueData){
     if(queueData.active===false){
-      repeatQueue.remaining=0;
+      repeatQueue.remaining=0;repeatQueue.duo=false;
     }else{
+      if(queueData.duo!==undefined)repeatQueue.duo=Boolean(queueData.duo);
       repeatQueue.total=queueData.total||repeatQueue.total;
       repeatQueue.remaining=queueData.remaining!==undefined?queueData.remaining:repeatQueue.remaining;
       if(queueData.caseId)repeatQueue.caseId=queueData.caseId;
@@ -183,6 +184,7 @@ function updateQueueUI(queueData){
       cancelBtn.hidden=true;
     }
   }
+  updateDuoUI();
   const switchBtn=$('#switch-to-live-ai');
   if(switchBtn){
     const current=active?callViews.get(active):null;
@@ -506,14 +508,22 @@ function updateDuoUI(){
   }
   const toggle=$('#duo-line-toggle');
   if(toggle){
-    toggle.hidden=!hasPartner;
-    if(hasPartner){
-      assignDuoLines(active,activeDuoPartnerId);
-      const current=duoLineNumbers.get(active)||1;
+    // The 1/2 toggle stays up for the whole Duo run (Andrew, Dec 12, 2026):
+    // queue-launched pairs appear between 15s refresh polls, one line can
+    // end while its partner lives, and between batches no line is live --
+    // hiding it in those windows read as "sometimes missing". It only
+    // disappears when no Duo call or Duo queue is in motion; with no live
+    // partner the buttons disable instead of vanishing.
+    const duoInMotion=hasPartner||Boolean(active&&callViews.get(active)?.duo)||Boolean(repeatQueue.duo&&repeatQueue.remaining>0);
+    toggle.hidden=!duoInMotion;
+    if(duoInMotion){
+      if(hasPartner)assignDuoLines(active,activeDuoPartnerId);
+      const current=(active&&duoLineNumbers.get(active))||1;
       toggle.querySelectorAll('.duo-line-btn').forEach(btn=>{
         const on=Number(btn.dataset.duoLine)===current;
         btn.classList.toggle('active',on);
         btn.setAttribute('aria-pressed',String(on));
+        btn.disabled=!hasPartner;
       });
     }
   }
@@ -531,7 +541,7 @@ function switchToDuoPartner(reason='Switched Duo Line'){
   activeDuoPartnerId=oldActive;
   active=newActive;
   message(`${reason} — now monitoring partner line`);
-  disconnect();
+  disconnect({keepAiTail:true});
   $('#transcript')?.replaceChildren();
   connect();
   updateDuoUI();
@@ -847,8 +857,11 @@ function connect(){
     if(d.type==='snapshot'){
       if(d.profile)personaName=d.profile.name;
       const targetPhone=savedCases.find(item=>item.id===d.caseId)?.phone||d.phone;
-      $('#transcript').replaceChildren();for(const t of d.transcript||[])appendTranscript(t,{instant:true,targetPhone});showCallState({...d,id:callId});
+      $('#transcript').replaceChildren();for(const t of d.transcript||[])appendTranscript(t,{instant:true,targetPhone});
+      if(d.duoPartnerId&&!endedCallIds.has(d.duoPartnerId)){activeDuoPartnerId=d.duoPartnerId;assignDuoLines(callId,activeDuoPartnerId);}
+      showCallState({...d,id:callId});
       if(d.queue)updateQueueUI(d.queue);
+      updateDuoUI();
     }
     if(d.type==='audio'){
       stopRingback();lastAudioAt=Date.now();
@@ -868,6 +881,10 @@ function connect(){
     if(d.type==='queue'){
       updateQueueUI(d.queue);
       if(d.message)message(d.message);
+      // A queue-launched Duo pair starts server-side; refresh now so the
+      // monitor and 1/2 toggle pick up both lines immediately instead of
+      // waiting for the 15s poll (the "toggle sometimes missing" window).
+      void refresh();
     }
     if(d.type==='transcript'){
       const current=callViews.get(callId)||{};
@@ -881,7 +898,10 @@ function connect(){
     }
     if(d.type==='ended'){
       endedCallIds.add(callId);
-      clearAudio();
+      // Let already-scheduled monitor audio drain (Andrew, Dec 12, 2026):
+      // clearAudio() here cut the tail of a completed voicemail clip.
+      // Only the caller track stops; the persona tail plays out.
+      clearAudio('caller');
       stopRingback();
       if(audioEnabled)void hangupTone();
       const text=d.reason||(d.status==='completed'?'Call completed.':'Call ended: '+(d.status||'completed'));
@@ -900,7 +920,7 @@ function connect(){
         const nextId=activeDuoPartnerId;
         activeDuoPartnerId=null;
         message(`Duo line finished (${text}). Switching monitor to partner line…`);
-        disconnect();
+        disconnect({keepAiTail:true});
         active=nextId;
         $('#transcript')?.replaceChildren();
         connect();
@@ -933,7 +953,7 @@ function connect(){
   };
 }
 
-function disconnect(){clearTimeout(reconnectTimer);clearAudio();stopRingback();lastAudioAt=0;lastScheduledAt=0;if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null;}}
+function disconnect({keepAiTail=false}={}){clearTimeout(reconnectTimer);if(keepAiTail)clearAudio('caller');else clearAudio();stopRingback();lastAudioAt=0;if(!keepAiTail)lastScheduledAt=0;if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null;}}
 function decode(u){u=(~u)&255;const n=(((u&15)<<3)+132)<<((u>>4)&7);return ((u&128)?132-n:n-132)/32768;}
 let keepAliveNode=null;
 function ensureKeepAlive(){
@@ -1204,17 +1224,11 @@ function flushAudio(track){
   let t=playTimes[track]||0;
   if(t<now){
     t=now+0.045;
-  }else if(track!=='ai'&&t>now+3){
-    // The schedule drifted far ahead (a long stall). Drop this track's
-    // not-yet-started buffers and resync; restarting on top of them used to
-    // play the next segment over the previous segment's tail. AI speech is
-    // exempt (Andrew, Dec 11, 2026): a whole persona line is sent at once,
-    // so its schedule legitimately runs seconds ahead -- dropping those
-    // buffers truncated the monitor audio mid-line and threw the captions
-    // (paced off the same schedule) out of sync with what was heard.
-    for(const n of [...nodes]){if(n.track===track&&n.__startAt>now+0.05){try{n.stop();}catch{}nodes.delete(n);}}
-    t=now+0.045;
   }
+  // Never drop scheduled buffers to resync (Andrew, Dec 11-12, 2026): the
+  // old >3s drift drop truncated persona lines, then caller/voicemail
+  // audio, mid-clip. A lagging monitor that plays everything late beats
+  // one that cuts; the schedule drains on its own between calls.
   playTimes[track]=t+b.duration;
   nodes.add(n);
   n.__startAt=t;

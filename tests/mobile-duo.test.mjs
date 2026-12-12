@@ -29,6 +29,24 @@ test('Duo 1/2 toggle sits right of Live transcript and switches the monitor',asy
   assert.match(js,/duo-line-btn'\)\.forEach\(btn=>btn\.addEventListener\('click',e=>\{e\.preventDefault\(\);e\.stopPropagation\(\);monitorDuoLine/);
 });
 
+test('Duo toggle stays visible through queue batches and ended partners; audio tail drains',async()=>{
+  const js=await read('public/app.js'),server=await read('server.mjs'),audio=await read('audio.mjs');
+  // Toggle presence is tied to the Duo run, not a live partner instant.
+  assert.match(js,/duoInMotion=hasPartner\|\|Boolean\(active&&callViews\.get\(active\)\?\.duo\)\|\|Boolean\(repeatQueue\.duo&&repeatQueue\.remaining>0\)/);
+  assert.match(js,/btn\.disabled=!hasPartner/);
+  // Queue-launched pairs are discovered on the queue event, not the 15s poll.
+  assert.match(js,/if\(d\.type==='queue'\)\{[\s\S]*?void refresh\(\);/);
+  assert.match(js,/if\(d\.duoPartnerId&&!endedCallIds\.has\(d\.duoPartnerId\)\)/);
+  // Ended/switch no longer truncates the scheduled monitor tail.
+  assert.match(js,/clearAudio\('caller'\);/);
+  assert.match(js,/disconnect\(\{keepAiTail:true\}\)/);
+  assert.doesNotMatch(js,/t>now\+3/);
+  // Full-mailbox: variants, late-segment queue cancel, launch-time recheck.
+  assert.match(audio,/export function isFullMailboxText/);
+  assert.match(server,/hasFullMailboxText\(joinedTranscriptText\(c\)\)&&\(serverQueue\.active\|\|serverQueue\.timer\)/);
+  assert.match(server,/Recheck at launch time/);
+});
+
 test('Edge TTS: AndrewNeural remapped, alternate-voice retry, say fallback not cached',async()=>{
   const audio=await read('audio.mjs');
   assert.doesNotMatch(audio,/'Eddy \(English \(US\)\)':'en-US-AndrewNeural'/);

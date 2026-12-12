@@ -341,6 +341,7 @@ input:not([type=checkbox]),textarea{padding:14px;min-height:48px}
 .duo-line-toggle[hidden]{display:none!important}
 .duo-line-btn{min-width:44px;min-height:36px;padding:6px 14px;font-size:15px;font-weight:800;background:transparent;color:var(--muted);border-radius:0;touch-action:manipulation}
 .duo-line-btn.active{background:var(--lime);color:#172015}
+.duo-line-btn:disabled{opacity:.45;cursor:default}
 .call-main-buttons{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
 .call-main-buttons>button{min-width:0;width:100%;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box}
 @media(max-width:800px){
