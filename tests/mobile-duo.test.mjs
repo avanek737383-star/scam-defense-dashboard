@@ -43,7 +43,7 @@ test('Duo toggle stays visible through queue batches and ended partners; audio t
   assert.doesNotMatch(js,/t>now\+3/);
   // Full-mailbox: variants, late-segment queue cancel, launch-time recheck.
   assert.match(audio,/export function isFullMailboxText/);
-  assert.match(server,/hasFullMailboxText\(joinedTranscriptText\(c\)\)&&\(serverQueue\.active\|\|serverQueue\.timer\)/);
+  assert.match(server,/hasFullMailboxText\(joinedTranscriptText\(c\)\)\)\{cancelServerQueue\('Remote mailbox is full'\);purgeFullMailboxCase/); // purge even single call
   assert.match(server,/Recheck at launch time/);
 });
 

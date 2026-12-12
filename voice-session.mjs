@@ -3,7 +3,7 @@ import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING,
 export class VoiceSession {
   constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=12000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
     Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
-    this.detector=new EndpointDetector({silenceMs});
+    this.detector=new EndpointDetector({silenceMs});this.baseSilenceMs=silenceMs;
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
@@ -113,12 +113,12 @@ export class VoiceSession {
     if(this.closed)return;
     clearTimeout(this.greetingTimer);this.cancelIdle();this.resetCallerSilence();
     this.mode='paused';this.voicemailCapture=true;this.captureBeepFlushed=false;
-    this.detector.maxMs=4500;
+    this.detector.maxMs=4500;this.detector.silenceMs=500; // greeting segments endpoint fast so later lines (mailbox full) caption before carrier hangup
     this.emit('mode',{mode:'paused'});
     if(this.pendingQueue.length||this.pending)void this.drain();
   }
   stopVoicemailCapture(){
-    this.voicemailCapture=false;this.detector.maxMs=12000;
+    this.voicemailCapture=false;this.detector.maxMs=12000;this.detector.silenceMs=this.baseSilenceMs;
     this.pending=null;this.pendingQueue=[];this.detector.reset();
   }
   async greet(text=GREETING,{followup=false}={}) {
@@ -294,14 +294,14 @@ export class VoiceSession {
         // A greeting segment that finishes transcribing after the voicemail
         // flow already paused the session still belongs in the transcript:
         // post it as a voicemail row instead of dropping it (Andrew, Dec 8).
-        if(!this.conversed&&text&&String(text).trim().length>=3)this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs:Math.round(input.length/8)});
+        if(text&&String(text).trim().length>=3&&(!this.conversed||this.finalFlush))this.emit('transcript',{role:'caller',text:displayText,kind:this.conversed?'speech':'voicemail',durationMs:Math.round(input.length/8)});
         // Capture segments must still be judged (Andrew, Dec 12, 2026): the
         // first greeting fragment arms capture, then a later segment says
         // the mailbox is full. Posting that row without acting on it left
         // the repeat queue running against a full box. Judge the joined
         // capture text so a split announcement still counts.
         this.captureText=[this.captureText,displayText].filter(Boolean).join(' ');
-        if(!this.conversed&&isFullMailboxText(this.captureText))await this.onVoicemail(this.captureText,{requireBeep:true});
+        if(!this.conversed&&isFullMailboxText(this.captureText)&&!this.finalFlushSilent)await this.onVoicemail(this.captureText,{requireBeep:true});
         return;
       }
       const durationMs=Math.round(input.length/8);
@@ -457,6 +457,36 @@ export class VoiceSession {
     }
   }
   operatorAudio(bytes) { if(this.mode==='human'&&!this.closed){this.send({event:'media',media:{payload:bytes.toString('base64')}});this.emit('audio',{track:'operator',payload:bytes.toString('base64')});} }
+  // Final caption flush (Andrew, Dec 12, 2026): carrier hangup after a
+  // mailbox-full announcement discarded the buffered greeting tail --
+  // close() reset the detector and aborted recognition, so "mailbox is
+  // full" never captioned and the case never purged. Before closing,
+  // transcribe everything still buffered/queued/in flight, in order.
+  // notifyVoicemail=false when the caller (endCall/status) will judge and
+  // purge itself, avoiding re-entrant endCall deadlock.
+  async finalizeTranscript({notifyVoicemail=true,timeoutMs=9000}={}){
+    if(this.finalizePromise)return this.finalizePromise;
+    this.finalizePromise=(async()=>{
+      const deadline=Date.now()+timeoutMs;
+      this.finalFlush=true;this.finalFlushSilent=!notifyVoicemail;
+      clearTimeout(this.greetingTimer);this.cancelIdle();this.resetCallerSilence();
+      if(this.mode==='ai'){this.mode='paused';this.voicemailCapture=true;this.detector.maxMs=4500;this.detector.silenceMs=500;}
+      else if(this.voicemailCapture){/* keep capturing */}
+      else {this.voicemailCapture=true;}
+      const tail=this.detector.flush();if(tail)this.pendingQueue.push(tail);
+      while(Date.now()<deadline){
+        if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
+        if(this.pendingQueue.length&&!this.busy&&!this.playing)void this.drain();
+        if(!this.busy&&!this.pendingQueue.length&&!this.pending){
+          const late=this.detector.flush();if(late){this.pendingQueue.push(late);continue;}
+          break;
+        }
+        await new Promise(r=>setTimeout(r,100));
+      }
+      this.finalFlush=false;this.finalFlushSilent=false;
+    })();
+    try{await this.finalizePromise;}finally{/* keep promise: idempotent */}
+  }
   close() {
     if(this.closed)return;
     this.closed=true;clearTimeout(this.greetingTimer);clearTimeout(this.silenceFallbackTimer);this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);

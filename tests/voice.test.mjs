@@ -361,3 +361,27 @@ test('voicemail capture keeps queued greeting segments and transcribes them grad
   v.stopVoicemailCapture();assert.equal(v.voicemailCapture,false);assert.equal(v.detector.maxMs,12000);
   v.close();
 });
+
+test('finalizeTranscript flushes buffered greeting tail before close (Dec 12 mailbox-full)',async()=>{
+  const events=[];let vm=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onVoicemail:async()=>vm++,stt:async()=>'Sorry, the voice mailbox is full.'});
+  v.enterVoicemailCapture();
+  v.pendingQueue.push(Buffer.alloc(16000,255));
+  await v.finalizeTranscript({notifyVoicemail:false});
+  assert.ok(events.some(e=>e.type==='transcript'&&/mailbox is full/.test(e.text)),'tail captioned');
+  assert.equal(vm,0,'silent finalize does not re-enter voicemail flow');
+  v.close();
+  const events2=[];let vm2=0;
+  const v2=new VoiceSession({send:()=>{},broadcast:e=>events2.push(e),onError:()=>{},onVoicemail:async()=>vm2++,stt:async()=>'The mailbox is full.'});
+  v2.enterVoicemailCapture();v2.pendingQueue.push(Buffer.alloc(16000,255));
+  await v2.finalizeTranscript({notifyVoicemail:true});
+  assert.equal(vm2,1,'notifying finalize fires onVoicemail for purge');
+  v2.close();
+});
+test('endpoint pre-roll retains quiet onset (800ms)',()=>{
+  const d=new EndpointDetector();
+  for(let i=0;i<60;i++)d.feed(silence); // 1.2s quiet
+  for(let i=0;i<20;i++)d.feed(spoken);
+  let r;for(let i=0;i<60&&!r?.utterance;i++)r=d.feed(silence);
+  assert.ok(r.utterance.length>=6400,'utterance includes pre-roll, got '+r.utterance.length);
+});

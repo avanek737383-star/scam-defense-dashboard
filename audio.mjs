@@ -268,7 +268,7 @@ export class EndpointDetector {
   constructor({threshold=900,silenceMs=700,maxMs=12000}={}){this.threshold=threshold;this.silenceMs=silenceMs;this.maxMs=maxMs;this.reset();}
   reset(){this.chunks=[];this.pre=[];this.speech=0;this.silence=0;this.total=0;this.talking=false;}
   feed(bytes){const pcm=decodeMuLaw(bytes);let energy=0;for(const v of pcm)energy+=v*v;const voiced=Math.sqrt(energy/Math.max(1,pcm.length))>=this.threshold;const ms=bytes.length/8;
-    if(!this.talking){this.pre.push(bytes);while(this.pre.reduce((n,b)=>n+b.length,0)>2400)this.pre.shift();if(!voiced)return {voiced,energy:Math.sqrt(energy/Math.max(1,pcm.length))};this.chunks=this.pre;this.pre=[];this.talking=true;}
+    if(!this.talking){this.pre.push(bytes);while(this.pre.reduce((n,b)=>n+b.length,0)>6400)this.pre.shift() /* 800ms pre-roll: quiet first word retained, not clipped (Dec 12, 2026) */;if(!voiced)return {voiced,energy:Math.sqrt(energy/Math.max(1,pcm.length))};this.chunks=this.pre;this.pre=[];this.talking=true;}
     else this.chunks.push(bytes);
     this.total+=ms;if(voiced){this.speech+=ms;this.silence=0;}else this.silence+=ms;
     // Two-tier endpointing: once a long utterance (e.g. an IVR menu prompt)
@@ -303,7 +303,11 @@ const CALL_FILTER='volume=2dB,alimiter=limit=0.85:level=false';
 export async function transcribe(input,{format='mulaw',signal}={}) {
   const dir=await mkdtemp(join(tmpdir(),'scam-voice-'));
   try{
-    const source=join(dir,'input'+(format==='mulaw'?'.wav':'.audio'));await writeFile(source,format==='mulaw'?wav(decodeMuLaw(input)):input,{mode:0o600});
+    const source=join(dir,'input'+(format==='mulaw'?'.wav':'.audio'));
+    // Pad 300ms of silence both ends: Whisper drops/clips a first word that
+    // starts at sample zero ("Your call has been..." lost "Your", Dec 12).
+    const padded=format==='mulaw'?Buffer.concat([Buffer.alloc(2400,0xff),input,Buffer.alloc(2400,0xff)]):input;
+    await writeFile(source,format==='mulaw'?wav(decodeMuLaw(padded)):input,{mode:0o600});
     const converted=join(dir,'speech.wav');await run(process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg',['-y','-v','error','-i',source,'-ar','16000','-ac','1',converted],{signal,timeout:15000});
     const output=join(dir,'transcript');await run(process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',['-m',process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin','-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','5','-bo','5'],{signal,timeout:30000,maxBuffer:1024*1024});
     return (await readFile(output+'.txt','utf8')).replace(/\[[^\]]*\]|\([^)]*\)/g,'').trim();
