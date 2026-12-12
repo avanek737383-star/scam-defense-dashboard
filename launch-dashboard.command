@@ -137,7 +137,7 @@ CLOSER
     disown 2>/dev/null || true
   fi
 }
-trap 'deliberate=1; cleanup; arm_self_close; exit 0' INT TERM
+trap 'deliberate=1; cleanup; arm_self_close; exit 0' INT TERM HUP
 if curl -fsS --max-time 1 http://127.0.0.1:8787/ >/dev/null 2>&1; then
   echo 'Port 8787 is already in use. Stop the existing dashboard before starting this session.'
   exit 1
@@ -191,7 +191,7 @@ echo 'Keep this Terminal window open. Press Control+C here to shut everything do
 echo 'The Stop app in Desktop/mining et. al cmds is the backup stop control.'
 echo 'Starting the dashboard does not place a call.'
 if [[ -x "${PROJECT_DIR}/scripts/sync-portfolio-stats.sh" ]]; then
-  "${PROJECT_DIR}/scripts/sync-portfolio-stats.sh" &
+  "${PROJECT_DIR}/scripts/sync-portfolio-stats.sh" </dev/null &
 fi
 TS_HOST=$("$TAILSCALE" status --json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null)
 PAGE_URL="http://127.0.0.1:8787/"
@@ -208,6 +208,7 @@ echo 'Not opening Safari automatically.'
 # down through the cleanup trap above.
 ( while kill -0 "$server_pid" 2>/dev/null; do sleep 1; done; kill -HUP $$ 2>/dev/null ) &
 reo_watchdog=$!
+if [[ -t 0 ]]; then
 stty -echo 2>/dev/null  # traceless reo (Andrew, Dec 8, 2026): keys are detected, never displayed
 echo 'Just type reo here anytime to open the page tab in Safari — no Enter needed.'
 reo_p1=''
@@ -229,5 +230,8 @@ while kill -0 "$server_pid" 2>/dev/null; do
   fi
 done
 stty echo 2>/dev/null
+else
+wait "$server_pid" 2>/dev/null || true
+fi
 kill "$reo_watchdog" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
