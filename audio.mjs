@@ -294,7 +294,7 @@ export async function transcribe(input,{format='mulaw',signal}={}) {
   try{
     const source=join(dir,'input'+(format==='mulaw'?'.wav':'.audio'));await writeFile(source,format==='mulaw'?wav(decodeMuLaw(input)):input,{mode:0o600});
     const converted=join(dir,'speech.wav');await run(process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg',['-y','-v','error','-i',source,'-ar','16000','-ac','1',converted],{signal,timeout:15000});
-    const output=join(dir,'transcript');await run(process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',['-m',process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin','-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','1','-bo','1'],{signal,timeout:30000,maxBuffer:1024*1024});
+    const output=join(dir,'transcript');await run(process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',['-m',process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin','-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','5','-bo','5'],{signal,timeout:30000,maxBuffer:1024*1024});
     return (await readFile(output+'.txt','utf8')).replace(/\[[^\]]*\]|\([^)]*\)/g,'').trim();
   }finally{await rm(dir,{recursive:true,force:true});}
 }
@@ -317,7 +317,7 @@ const EDGE_VOICE_MAP={
   'Shelley (English (UK))':'en-GB-LibbyNeural',
   'Reed (English (US))':'en-US-ChristopherNeural',
   'Flo (English (US))':'en-US-JennyNeural',
-  'Eddy (English (US))':'en-US-AndrewNeural',
+  'Eddy (English (US))':'en-US-BrianNeural', // was AndrewNeural: service closed every synthesis (1006) Dec 12, 2026 while other voices worked
   'Sandy (English (US))':'en-US-MichelleNeural',
   'Shelley (English (US))':'en-US-AriaNeural',
   'Rocko (English (US))':'en-US-EricNeural'
@@ -329,8 +329,8 @@ async function renderSay(dir,text,voice,rate,signal){
   const raw=join(dir,'speech.mulaw');await run(FFMPEG_BIN,['-y','-v','error','-i',aiff,'-ar','8000','-ac','1','-af',CALL_FILTER,'-f','mulaw',raw],{signal,timeout:15000});
   const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.9,6000,0.1)),body]);
 }
-async function renderEdge(dir,text,voice,rate,signal){
-  const ev=edgeVoiceFor(voice),er=edgeRateFor(rate);
+async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
+  const ev=voiceOverride||edgeVoiceFor(voice),er=edgeRateFor(rate);
   const chunks=String(text).split(/\[\[slnc\s+(\d+)\]\]/);
   const wavs=[];let n=0;let started=false;
   for(let i=0;i<chunks.length;i++){
@@ -359,10 +359,25 @@ export async function synthesize(text,{signal,voice=process.env.TTS_VOICE||'Dani
   if(speechCache.has(cacheKey))return speechCache.get(cacheKey);
   const dir=await mkdtemp(join(tmpdir(),'scam-edge-'));
   try{
-    let audio;
-    try{audio=await renderEdge(dir,text,voice,rate,signal);}
-    catch(err){if(signal?.aborted)throw signal.reason;console.error('TTS: Edge voice failed, falling back to macOS say:',err?.message||err);audio=await renderSay(dir,text,voice,rate,signal);}
-    speechCache.set(cacheKey,audio);while(speechCache.size>96)speechCache.delete(speechCache.keys().next().value);return audio;
+    let audio,edgeOk=false;
+    try{audio=await renderEdge(dir,text,voice,rate,signal);edgeOk=true;}
+    catch(err){
+      if(signal?.aborted)throw signal.reason;
+      // One retry on a different neural voice before giving up on Edge: a
+      // single voice can be broken service-side (AndrewNeural, Dec 12, 2026)
+      // while the service itself is fine.
+      const primary=edgeVoiceFor(voice),alternate=primary==='en-US-RogerNeural'?'en-US-BrianNeural':'en-US-RogerNeural';
+      try{audio=await renderEdge(dir,text,voice,rate,signal,alternate);edgeOk=true;console.error(`TTS: Edge voice ${primary} failed; alternate ${alternate} succeeded.`);}
+      catch(err2){
+        if(signal?.aborted)throw signal.reason;
+        const brief=String(err2?.message||err2).split('\n').filter(l=>/Error|error|failed|closed/i.test(l)).slice(-1)[0]||'unknown error';
+        console.error(`TTS: Edge voices ${primary}/${alternate} failed (${brief.trim()}); falling back to macOS say.`);
+        audio=await renderSay(dir,text,voice,rate,signal);
+      }
+    }
+    // Only cache real Edge audio: caching a say fallback would pin the robot
+    // voice for the whole session even after Edge recovers.
+    if(edgeOk)speechCache.set(cacheKey,audio);while(speechCache.size>96)speechCache.delete(speechCache.keys().next().value);return audio;
   }finally{await rm(dir,{recursive:true,force:true});}
 }
 

@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
-    "test": "node --test tests/voice.test.mjs tests/call-state.test.mjs tests/profile.test.mjs tests/server.test.mjs tests/enhancements.test.mjs tests/case-ocr.test.mjs tests/case-notes.test.mjs tests/improvements.test.mjs tests/state-merge.test.mjs tests/deletion-audit.test.mjs",
+    "test": "node --test tests/voice.test.mjs tests/call-state.test.mjs tests/profile.test.mjs tests/server.test.mjs tests/enhancements.test.mjs tests/case-ocr.test.mjs tests/case-notes.test.mjs tests/improvements.test.mjs tests/state-merge.test.mjs tests/deletion-audit.test.mjs tests/mobile-duo.test.mjs",
     "test:ui": "node --test tests/ui.test.mjs tests/monitor-live.test.mjs"
   },
   "dependencies": {

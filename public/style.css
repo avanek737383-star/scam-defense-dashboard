@@ -328,3 +328,37 @@ input:not([type=checkbox]),textarea{padding:14px;min-height:48px}
   .unclear-tag{background:#f3ecd4;color:#7a5a05;border-color:#cbb26a}
   .login-card{box-shadow:0 20px 60px rgba(0,0,0,.15)}
 }
+
+/* Dec 12, 2026 (Andrew, mobile): call buttons were cut off on the right --
+   nowrap labels forced grid columns wider than the panel. Columns now shrink
+   (minmax(0,1fr)), every call button wraps and stays inside its column.
+   Status line, number pill, and Screen-awake pill center on mobile; the
+   wake pill is larger and readable in light mode. Duo 1/2 toggle sits at
+   the right of the Live transcript summary. */
+#transcript-panel summary{display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none}
+#transcript-panel summary::-webkit-details-marker{display:none}
+.duo-line-toggle{display:inline-flex;gap:0;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex-shrink:0}
+.duo-line-toggle[hidden]{display:none!important}
+.duo-line-btn{min-width:44px;min-height:36px;padding:6px 14px;font-size:15px;font-weight:800;background:transparent;color:var(--muted);border-radius:0;touch-action:manipulation}
+.duo-line-btn.active{background:var(--lime);color:#172015}
+.call-main-buttons{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.call-main-buttons>button{min-width:0;width:100%;white-space:normal;overflow-wrap:anywhere;box-sizing:border-box}
+@media(max-width:800px){
+  .live-status .panel-head{flex-direction:column;align-items:center;text-align:center;gap:10px}
+  .live-status .panel-head>div{text-align:center}
+  .header-status-cluster{justify-content:center;width:100%}
+  .active-target-pill{justify-content:center;text-align:center;margin-inline:auto}
+  .live-status #call-status{text-align:center}
+  .call-controls-right .call-main-buttons{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .call-controls-right .call-main-buttons>button{min-width:0;width:100%;white-space:normal;overflow-wrap:anywhere}
+  header{align-items:center;text-align:center}
+  header .eyebrow{text-align:center}
+  .header-actions{justify-content:center;width:100%}
+  #wake-lock-pill{font-size:15px;font-weight:700;padding:10px 18px;min-height:44px;border-radius:999px}
+}
+@media (prefers-color-scheme: light){
+  .pill-awake{background:#dcecc9;color:#33550a;border-color:#a9c69b}
+  .pill-awake:hover{background:#cfe3b4}
+  .pill-sleep{background:#e8ebe6;color:#3f4a42;border-color:#c9d1c6}
+  .duo-line-btn.active{color:#fff}
+}

@@ -19,6 +19,11 @@ function savePersistentSettings(){
 let repeatQueue={caseId:null,total:1,remaining:0,directVoicemail:false,timer:null};
 let callInMotion=false;
 let activeDuoPartnerId=null,voicemailWaitStart=null;
+// Stable Duo line numbers (Andrew, Dec 12, 2026): the first line placed is 1,
+// its partner is 2, and the 1/2 toggle right of "Live transcript" flips the
+// monitor (audio + transcript) between them without renumbering.
+const duoLineNumbers=new Map();
+function assignDuoLines(firstId,partnerId){if(firstId&&!duoLineNumbers.has(firstId))duoLineNumbers.set(firstId,1);if(partnerId&&!duoLineNumbers.has(partnerId))duoLineNumbers.set(partnerId,duoLineNumbers.get(firstId)===2?1:2);}
 
 function syncStepperEditability(){
   const mobile=window.innerWidth<=800;
@@ -494,12 +499,30 @@ function showCallState(c){
 }
 function updateDuoUI(){
   const switchBtn=$('#switch-duo');
-  if(!switchBtn)return;
   const hasPartner=Boolean(active&&activeDuoPartnerId&&!endedCallIds.has(activeDuoPartnerId));
-  switchBtn.hidden=!hasPartner;
-  if(hasPartner){
-    switchBtn.textContent='🔁 Switch Duo Line';
+  if(switchBtn){
+    switchBtn.hidden=!hasPartner;
+    if(hasPartner)switchBtn.textContent='🔁 Switch Duo Line';
   }
+  const toggle=$('#duo-line-toggle');
+  if(toggle){
+    toggle.hidden=!hasPartner;
+    if(hasPartner){
+      assignDuoLines(active,activeDuoPartnerId);
+      const current=duoLineNumbers.get(active)||1;
+      toggle.querySelectorAll('.duo-line-btn').forEach(btn=>{
+        const on=Number(btn.dataset.duoLine)===current;
+        btn.classList.toggle('active',on);
+        btn.setAttribute('aria-pressed',String(on));
+      });
+    }
+  }
+}
+function monitorDuoLine(line){
+  if(!active||!activeDuoPartnerId||endedCallIds.has(activeDuoPartnerId))return;
+  assignDuoLines(active,activeDuoPartnerId);
+  if((duoLineNumbers.get(active)||1)===line)return;
+  switchToDuoPartner(`Monitoring Duo line ${line}`);
 }
 function switchToDuoPartner(reason='Switched Duo Line'){
   if(!activeDuoPartnerId||endedCallIds.has(activeDuoPartnerId))return false;
@@ -545,6 +568,7 @@ async function callCaseId(caseId,{directVoicemail=false,count=1,duo=false}={}){
       const c=await api('/api/calls',{method:'POST',body:JSON.stringify({caseId,approved:true,processingConsent:true,directVoicemail,count,duo})});
       active=c.id;endedCallIds.delete(c.id);
       activeDuoPartnerId=c.duoCallId||c.duoPartnerId||null;
+      if(activeDuoPartnerId)assignDuoLines(active,activeDuoPartnerId);
       if(activeDuoPartnerId)endedCallIds.delete(activeDuoPartnerId);
       $('#transcript')?.replaceChildren();showCallState({...c,directVoicemail,duo});connect();
       if(c.queue)updateQueueUI(c.queue);
@@ -617,6 +641,7 @@ async function refreshState({selectCaseId}={}){
       }
       const partner=activeCalls.find(call=>call.id!==c.id);
       activeDuoPartnerId=partner?partner.id:(c.duoPartnerId||c.duoCallId||null);
+      if(activeDuoPartnerId)assignDuoLines(c.id,activeDuoPartnerId);
       casePanelKey=null;
       showCallState(c);
       updateDuoUI();
@@ -1717,6 +1742,7 @@ $('#switch-to-live-ai')?.addEventListener('click',()=>action(async()=>{
 }));
 
 if($('#switch-duo'))$('#switch-duo').onclick=()=>switchToDuoPartner('Operator switched Duo Line');
+document.querySelectorAll('.duo-line-btn').forEach(btn=>btn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();monitorDuoLine(Number(btn.dataset.duoLine));}));
 
 if($('#empty-trash')){
   $('#empty-trash').onclick=()=>{
