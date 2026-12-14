@@ -999,6 +999,11 @@ function connect(){
         updateDuoUI();
       }
       showCallState({...d,id:callId,ended:true});
+      // Unlock Call Target immediately (Andrew, Dec 14, 2026): refresh()
+      // raced the server still listing the call active, leaving the button
+      // disabled/gray until the 15s poll or a page refresh.
+      if(!d.queue?.active){callInMotion=false;renderWagon();}
+      for(const ms of [600,1800,3500])setTimeout(()=>void refresh(),ms);
       if(callId===active)active=null;
       const sp=$('#session-pill');
       const cs=$('#call-status');

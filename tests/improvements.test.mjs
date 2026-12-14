@@ -372,3 +372,10 @@ test('answer wait: persona listens first, greeting only into silence', async () 
   assert.ok(voice.includes('listening first'), 'status shows listening-first state');
   assert.ok(voice.includes('this.beepLatched||this.beepVoicemailFired'), 'beep during wait suppresses greeting');
 });
+
+test('call target unlocks immediately when a call ends', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const app = await readFile(resolve(rootDir, 'public/app.js'), 'utf8');
+  assert.ok(app.includes('if(!d.queue?.active){callInMotion=false;renderWagon();}'), 'ended unlocks wagon unless queue active');
+  assert.ok(app.includes('[600,1800,3500]'), 'refresh retries after ended');
+});
