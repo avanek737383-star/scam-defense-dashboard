@@ -299,7 +299,7 @@ test('evening batch: VoicemailGate resetQuiet keeps a beep heard during recognit
   assert.equal(gate.sawBeep, true);
   gate.resetQuiet();
   assert.equal(gate.sawBeep, true, 'beep latch survives the greeting-detection reset');
-  for (let i = 0; i < 30; i++) gate.feed(quiet);
+  for (let i = 0; i < 40; i++) gate.feed(quiet);
   assert.equal(gate.ready, true, 'gate opens on post-beep quiet after resetQuiet');
 });
 

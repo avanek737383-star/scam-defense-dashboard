@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
+import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,formatSpokenDigits,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
 const tick=()=>new Promise(r=>setImmediate(r));const spoken=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*7000));const silence=Buffer.alloc(160,255);
 test('mu-law conversion retains speech amplitude and signed polarity',()=>{const p=Int16Array.from([-30000,-8000,-1000,0,1000,8000,30000]);const decoded=decodeMuLaw(encodeMuLaw(p));for(let i=0;i<p.length;i++)assert.ok(Math.abs(decoded[i]-p[i])<Math.max(15,Math.abs(p[i])*.06));assert.equal(wav(p).readUInt32LE(40),14);});
 test('endpointing requires real speech followed by silence',()=>{const d=new EndpointDetector();for(let i=0;i<80;i++)assert.ok(!d.feed(silence).utterance);for(let i=0;i<20;i++)assert.ok(!d.feed(spoken).utterance);let result;for(let i=0;i<35;i++)result=d.feed(silence);assert.ok(result.utterance.length>3000);});
@@ -99,7 +99,7 @@ test('voicemail requires a sustained beep followed by silence, including a beep 
   assert.equal(gate.ready,false,'One tonal speech frame cannot open the gate');
   for(let i=0;i<10;i++)gate.feed(beep);
   assert.equal(gate.ready,false,'Do not speak over the beep itself');
-  for(let i=0;i<15;i++)gate.feed(silence);
+  for(let i=0;i<40;i++)gate.feed(silence);
   assert.equal(gate.ready,true);
 });
 test('partial voicemail greetings and full-mailbox menus never trigger a conversation or DTMF',async()=>{
@@ -273,12 +273,12 @@ test('voicemail gate: prompt, long quiet, and a repeated prompt never open the b
   assert.equal(voicemailGateReady(gate,{requireBeep:true}),false);
   // A genuine beep ending into quiet opens the beep gate.
   for(let i=0;i<50;i++)gate.feed(beep);
-  for(let i=0;i<25;i++)gate.feed(silence);
+  for(let i=0;i<40;i++)gate.feed(silence);
   assert.equal(voicemailGateReady(gate,{requireBeep:true}),true);
   // Speech resuming after a beep makes that beep stale: the gate closes.
   const gate2=new VoicemailGate({silenceMs:4200,beepMs:160,afterBeepMs:400,quietThreshold:750});
   for(let i=0;i<50;i++)gate2.feed(beep);
-  for(let i=0;i<25;i++)gate2.feed(silence);
+  for(let i=0;i<40;i++)gate2.feed(silence);
   assert.equal(gate2.readyByBeep,true);
   gate2.feed(harmonic);
   assert.equal(gate2.readyByBeep,false,'speech after a beep must close the gate again');
@@ -289,7 +289,8 @@ test('voicemail gate: prompt, long quiet, and a repeated prompt never open the b
 });
 test('breaths are long and unhurried, not a sprint uphill',()=>{
   assert.equal(breathPcm(0.9).length,7200);
-  assert.ok(breathAudio().length>=8000,'the pause breath should run about a second, not a third of one');
+  assert.ok(breathAudio().length<=4800,'pause breath should be short and quiet (Dec 13, 2026)');
+  assert.ok(Math.max(...[...breathPcm(0.55,1400)].map(Math.abs))<2500,'breath peak must stay well under speech');
 });
 
 test('long IVR-style utterances endpoint on a short pause; short turns keep the full wait',()=>{
@@ -384,4 +385,12 @@ test('endpoint pre-roll retains quiet onset (800ms)',()=>{
   for(let i=0;i<20;i++)d.feed(spoken);
   let r;for(let i=0;i<60&&!r?.utterance;i++)r=d.feed(silence);
   assert.ok(r.utterance.length>=6400,'utterance includes pre-roll, got '+r.utterance.length);
+});
+test('Dec 13 voicemail fragment, gate, and no fabricated +1',()=>{
+  assert.ok(isVoicemailGreeting('to an automated voice messaging system.'));
+  assert.equal(formatSpokenDigits('+1-631-555-0118 is not available.'),'631-555-0118 is not available.');
+  const gate=new VoicemailGate({afterBeepMs:250});
+  gate.sawBeep=true;gate.beepEnded=true;gate.quietMs=300;
+  assert.equal(gate.readyByBeep,false,'needs 700ms quiet after beep');
+  gate.quietMs=700;assert.equal(gate.readyByBeep,true);
 });

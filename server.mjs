@@ -321,7 +321,7 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
    const settleUntil=Date.now()+1500;
    while(Date.now()<settleUntil&&c.voicemailActive&&!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN)await new Promise(r=>setTimeout(r,100));
    if(c.ended||c.ending||ws.readyState!==WebSocket.OPEN||!c.voice||c.voice.closed||!c.voicemailActive)return;
-   if(c.voicemailGate.speechMs>=400){c.voicemailGate.resetQuiet();continue;}
+   if(c.voicemailGate.speechMs>=200){/* Prompt resumed: false beep or greeting still talking. Invalidate beep and wait for a genuine one; never talk over it (Dec 13, 2026). */ c.voicemailGate.sawBeep=false;c.voicemailGate.beepEnded=false;c.voicemailGate.beepDone=false;c.voicemailGate.resetQuiet();continue;}
    try{
      c.voice.stopVoicemailCapture?.();
      c.voicemailCompleted=true;

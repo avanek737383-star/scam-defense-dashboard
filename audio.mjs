@@ -35,7 +35,7 @@ export function formatSpokenDigits(text){
   // get one consistent shape (Andrew, Dec 8, 2026): join spaced digit runs,
   // then format 10-digit numbers as XXX-XXX-XXXX and 7-digit runs as
   // XXX-XXXX. Bare digit runs (reference numbers) are left untouched.
-  return String(text||'').replace(/(?:\d[ -]){3,}\d/g,m=>{
+  return String(text||'').replace(/\+1[- ](?=\d{3}[- ]\d{3}[- ]\d{4})/g,'').replace(/(?:\d[ -]){3,}\d/g,m=>{
     const digits=m.replace(/\D/g,'');
     if(digits.length===10)return `${digits.slice(0,3)}-${digits.slice(3,6)}-${digits.slice(6)}`;
     if(digits.length===7)return `${digits.slice(0,3)}-${digits.slice(3)}`;
@@ -81,7 +81,7 @@ export function detectIvrMenu(text){
 }
 export function isVoicemailGreeting(text){
   if(!text)return false;
-  return /\b(?:leave|record)\s+(?:(?:a|your)\s+)?(?:detailed\s+|brief\s+|short\s+|quick\s+)?message\b|\bleave\s+(?:your\s+)?name\b|\b(?:did not|didn't)\s+(?:get|receive)\s+(?:your\s+)?message\b|\b(?:not available|unavailable|cannot take|can't take|unable to take|is not accepting)\b|\byou(?: have|'ve) reached\b|\b(?:reached|welcome to)\b.{0,50}\b(?:voicemail|voice mail|wireless customer|subscriber|automated voice|claims department|claims office|prize claims|winner services)\b|\b(?:at|after)\s+the\s+(?:tone|beep)\b|\bforwarded\s+to\s+(?:an?\s+)?(?:automatic|automated)?\s*(?:voice\s+)?(?:mail|message|messaging|system)\b|\bmailbox\s+is\s+full\b|\bplease\s+try\s+your\s+call\s+again\s+later\b|\bto\s+(?:leave\s+a\s+(?:callback|message|numeric|page)|send\s+an?\s+sms)\b|^\s*(?:\d\s*){4,}\.?\s*$/i.test(text);
+  return /\b(?:leave|record)\s+(?:(?:a|your)\s+)?(?:detailed\s+|brief\s+|short\s+|quick\s+)?message\b|\bleave\s+(?:your\s+)?name\b|\b(?:did not|didn't)\s+(?:get|receive)\s+(?:your\s+)?message\b|\b(?:not available|unavailable|cannot take|can't take|unable to take|is not accepting)\b|\byou(?: have|'ve) reached\b|\b(?:reached|welcome to)\b.{0,50}\b(?:voicemail|voice mail|wireless customer|subscriber|automated voice|claims department|claims office|prize claims|winner services)\b|\b(?:at|after)\s+the\s+(?:tone|beep)\b|\bforwarded\s+to\s+(?:an?\s+)?(?:automatic|automated)?\s*(?:voice\s+)?(?:mail|message|messaging|system)\b|\bautomated voice messaging(?: system)?\b|\bvoice messaging system\b|\bthe person you(?:'re| are) trying to reach\b|\bthe number you (?:have )?dialed\b[^.]{0,60}\b(?:not available|unavailable|disconnected|no longer in service)\b|\bmailbox\s+is\s+full\b|\bplease\s+try\s+your\s+call\s+again\s+later\b|\bto\s+(?:leave\s+a\s+(?:callback|message|numeric|page)|send\s+an?\s+sms)\b|^\s*(?:\d\s*){4,}\.?\s*$/i.test(text);
 }
 // Mailbox-full announcements (Andrew, Dec 12, 2026): carriers phrase this
 // several ways and Whisper splits it across greeting segments, so match the
@@ -124,6 +124,9 @@ export function isCarrierFragment(text){
   // half of a voicemail greeting, not a person speaking: the rest of the
   // greeting (and the beep) is still coming.
   return /^your call has been\b/.test(t)
+    || /\bautomated voice messaging(?: system)?\b/.test(t)
+    || /^to an? automated\b/.test(t)
+    || /\bforwarded to an? automated\b/.test(t)
     || /^the person you(?:'re| are) trying to reach\b/.test(t)&&t.length<48
     || /^the number you (?:have )?dialed\b/.test(t)&&t.length<48
     || /^you have reached the (?:voice ?mail|mailbox)\b/.test(t)&&t.length<48;
@@ -206,11 +209,11 @@ export class VoicemailGate {
       const quiet=Math.sqrt(sum/Math.max(1,pcm.length))<this.quietThreshold;
       if(detectBeep(frame)){this.toneMs+=ms;if(this.toneMs>=this.beepMs)this.sawBeep=true;this.quietMs=0;this.beepEnded=false;this.beepTailMs=0;this.beepDone=false;}
       else if(quiet){if(this.toneMs>=this.beepMs)this.beepEnded=true;this.toneMs=0;this.quietMs+=ms;if(this.sawBeep){this.beepTailMs+=ms;if(this.beepTailMs>=200)this.beepDone=true;}}
-      else{this.toneMs=0;this.quietMs=0;this.beepEnded=false;this.speechMs+=ms;if(this.sawBeep){this.beepTailMs+=ms;if(this.beepTailMs>=200)this.beepDone=true;}}
+      else{this.toneMs=0;this.quietMs=0;this.beepEnded=false;this.speechMs+=ms;/* Speech resuming after a tone-like sound means the greeting is still talking (Dec 13, 2026): it must never complete the beep gate. */ this.beepTailMs=0;this.beepDone=false;}
     }
     return this.ready;
   }
-  get readyByBeep(){return (this.beepEnded&&this.quietMs>=this.afterBeepMs)||(this.beepDone&&this.beepTailMs>=this.afterBeepMs+200);}
+  get readyByBeep(){return this.beepEnded&&this.quietMs>=Math.max(this.afterBeepMs,700);}
   get ready(){return this.quietMs>=this.silenceMs||this.readyByBeep;}
 }
 // Speech may only start when the flow's beep requirement is genuinely met.
@@ -268,7 +271,7 @@ export class EndpointDetector {
   constructor({threshold=900,silenceMs=700,maxMs=12000}={}){this.threshold=threshold;this.silenceMs=silenceMs;this.maxMs=maxMs;this.reset();}
   reset(){this.chunks=[];this.pre=[];this.speech=0;this.silence=0;this.total=0;this.talking=false;}
   feed(bytes){const pcm=decodeMuLaw(bytes);let energy=0;for(const v of pcm)energy+=v*v;const voiced=Math.sqrt(energy/Math.max(1,pcm.length))>=this.threshold;const ms=bytes.length/8;
-    if(!this.talking){this.pre.push(bytes);while(this.pre.reduce((n,b)=>n+b.length,0)>6400)this.pre.shift() /* 800ms pre-roll: quiet first word retained, not clipped (Dec 12, 2026) */;if(!voiced)return {voiced,energy:Math.sqrt(energy/Math.max(1,pcm.length))};this.chunks=this.pre;this.pre=[];this.talking=true;}
+    if(!this.talking){this.pre.push(bytes);while(this.pre.reduce((n,b)=>n+b.length,0)>12800)this.pre.shift() /* 1.6s pre-roll: quiet greeting start retained, not clipped (Dec 13, 2026) */;if(!voiced)return {voiced,energy:Math.sqrt(energy/Math.max(1,pcm.length))};this.chunks=this.pre;this.pre=[];this.talking=true;}
     else this.chunks.push(bytes);
     this.total+=ms;if(voiced){this.speech+=ms;this.silence=0;}else this.silence+=ms;
     // Two-tier endpointing: once a long utterance (e.g. an IVR menu prompt)
@@ -285,18 +288,18 @@ export class EndpointDetector {
 // A soft inhale: band-limited noise with a swell envelope, generated in-process
 // so it can play instantly (no synthesis latency). Used between sentences inside
 // a spoken line and as the first sound after a caller pauses.
-export function breathPcm(seconds=0.45,peak=7000,release=0.5){
+export function breathPcm(seconds=0.4,peak=1600,release=0.5){
   const n=Math.max(1,Math.round(seconds*8000)),pcm=new Int16Array(n);let lp=0;
   for(let i=0;i<n;i++){const t=i/n;let env;
     if(t<0.35)env=Math.sin((Math.PI/2)*(t/0.35));
     else if(t>1-release)env=Math.cos((Math.PI/2)*((t-(1-release))/release));
     else env=1;
-    const white=Math.random()*2-1;lp+=0.22*(white-lp);pcm[i]=Math.max(-32767,Math.min(32767,Math.round(lp*env*peak*1.6)));}
+    const white=Math.random()*2-1;lp+=0.10*(white-lp);pcm[i]=Math.max(-32767,Math.min(32767,Math.round(lp*env*peak)));}
   return pcm;
 }
 let breathCache=null;
 export function breathAudio(){
-  if(!breathCache)breathCache=encodeMuLaw(breathPcm(1.1,7000));
+  if(!breathCache)breathCache=encodeMuLaw(breathPcm(0.55,1400));
   return breathCache;
 }
 const CALL_FILTER='volume=2dB,alimiter=limit=0.85:level=false';
@@ -306,7 +309,7 @@ export async function transcribe(input,{format='mulaw',signal}={}) {
     const source=join(dir,'input'+(format==='mulaw'?'.wav':'.audio'));
     // Pad 300ms of silence both ends: Whisper drops/clips a first word that
     // starts at sample zero ("Your call has been..." lost "Your", Dec 12).
-    const padded=format==='mulaw'?Buffer.concat([Buffer.alloc(2400,0xff),input,Buffer.alloc(2400,0xff)]):input;
+    const padded=format==='mulaw'?Buffer.concat([Buffer.alloc(4800,0xff),input,Buffer.alloc(4800,0xff)]):input;
     await writeFile(source,format==='mulaw'?wav(decodeMuLaw(padded)):input,{mode:0o600});
     const converted=join(dir,'speech.wav');await run(process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg',['-y','-v','error','-i',source,'-ar','16000','-ac','1',converted],{signal,timeout:15000});
     const output=join(dir,'transcript');await run(process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',['-m',process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin','-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','5','-bo','5'],{signal,timeout:30000,maxBuffer:1024*1024});
@@ -342,7 +345,7 @@ function edgeRateFor(rate){const pct=Math.max(-50,Math.min(50,Math.round((Number
 async function renderSay(dir,text,voice,rate,signal){
   const aiff=join(dir,'speech.aiff');await run('/usr/bin/say',['-v',voice,'-r',String(rate),'-o',aiff,'--',text],{signal,timeout:20000});
   const raw=join(dir,'speech.mulaw');await run(FFMPEG_BIN,['-y','-v','error','-i',aiff,'-ar','8000','-ac','1','-af',CALL_FILTER,'-f','mulaw',raw],{signal,timeout:15000});
-  const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.9,6000,0.1)),body]);
+  const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.45,1300,0.1)),body]);
 }
 async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
   const ev=voiceOverride||edgeVoiceFor(voice),er=edgeRateFor(rate);
@@ -354,8 +357,8 @@ async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
     // so a multi-sentence reply sounds like one person talking.
     const sentences=chunks[i].split(/(?<=[.!?])\s+/).map(s=>s.trim()).filter(Boolean);
     for(let j=0;j<sentences.length;j++){
-      if(!started){const lw=join(dir,`lead${n++}.wav`);await writeFile(lw,wav(breathPcm(0.9,6000,0.1)));wavs.push(lw);started=true;}
-      if(j>0){const bw=join(dir,`breath${n++}.wav`);await writeFile(bw,wav(breathPcm(0.8,5500,0.15)));wavs.push(bw);}
+      if(!started){const lw=join(dir,`lead${n++}.wav`);await writeFile(lw,wav(breathPcm(0.45,1300,0.1)));wavs.push(lw);started=true;}
+      if(j>0){const bw=join(dir,`breath${n++}.wav`);await writeFile(bw,wav(breathPcm(0.4,1100,0.15)));wavs.push(bw);}
       const mp3=join(dir,`part${n}.mp3`),w=join(dir,`part${n}.wav`);n++;
       await run(EDGE_TTS_BIN,['-m','edge_tts','--voice',ev,`--rate=${er}`,`--text=${sentences[j]}`,'--write-media',mp3],{signal,timeout:30000});
       await run(FFMPEG_BIN,['-y','-v','error','-i',mp3,'-ar','8000','-ac','1',w],{signal,timeout:15000});

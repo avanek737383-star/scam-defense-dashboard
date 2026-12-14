@@ -12,7 +12,7 @@ const rootDir = fileURLToPath(new URL('.', import.meta.url));
 const OWN_CALLBACK_NUMBERS = new Set(['+13135550100']);
 const TOLL_FREE_PREFIXES = new Set(['800', '888', '877', '866', '855', '844', '833']);
 
-const UI_CHROME_LINE_RE = /^(?:r\/[a-z0-9_]+|u\/[a-z0-9_-]+(?:\s*[•·]\s*\d+[smhdwy])?|\d{1,2}:\d{2}(?:\s?[AP]M)?|(?:LTE|5G|4G|Wi-?Fi|\d{1,3}%)|Join|Joined|Share|Save|Hide|Report|Reply|Vote|Upvote|Downvote|Best|Top|New|Controversial|Old|Q&A|Comments?|Add a comment|Be the first to comment|AutoModerator|MOD|OP|\d+(?:\.\d+)?[kKmM]?|\d+\s+comments?|[•·|<>«»↑↓]+|Posted by.*)$/i;
+const UI_CHROME_LINE_RE = /^(?:r\/[a-z0-9_]+|u\/[a-z0-9_-]+(?:\s*[•·]\s*\d+[smhdwy])?|\d{1,2}:\d{2}(?:\s?[AP]M)?|(?:LTE|5G\+?|4G|Wi-?Fi|\d{1,3}%)|[.\s]*(?:5G\+?|LTE|4G)|missed call\b.*|.*availability[_ ]settings.*|.*didn'?t ring because.*|google voice|calls|messages|voicemail|search(?: calls| messages)?|archive|block(?:\/report)?|spam|unread|Join|Joined|Share|Save|Hide|Report|Reply|Vote|Upvote|Downvote|Best|Top|New|Controversial|Old|Q&A|Comments?|Add a comment|Be the first to comment|AutoModerator|MOD|OP|\d+(?:\.\d+)?[kKmM]?|\d+\s+comments?|[•·|<>«»↑↓]+|Posted by.*)$/i;
 const URL_RE = /(?:https?:\/\/|ftp:\/\/|www\.)\S+|(?:^|[\s(])(?:[a-z\d-]+\.)+(?:com|org|net|io|co|gov|edu|info|biz|xyz|uk|us|ca|app|online|site|link)(?:\/\S*)?/gi;
 
 export function stripUrls(text) {
@@ -129,7 +129,7 @@ export function extractTitleAndBody(lines) {
   for (const rawLine of list) {
     // Bot comments are furniture, not case story: drop the whole line.
     if (/^\s*(?:u\/[a-z0-9_-]+\s*[\u2022\u00b7]\s*)?automoderator\b/i.test(String(rawLine || ''))) continue;
-    const line = stripRedditChrome(stripUrls(rawLine));
+    const line = stripRedditChrome(stripUrls(rawLine)).replace(/^[.\s]*(?:5G\+?|LTE|4G)\b[\s.]*/i,'').trim();
     // Vision may merge several footer buttons into one line. Stop before comments.
     if (/^(?:add a comment|view all comments|top comments?|best comments?|share\s+(?:add a comment|\d+\s+comments?))\b/i.test(line)) break;
     if (!isSubstantiveLine(line)) continue;
@@ -222,10 +222,14 @@ export async function extractCaseFromOcr(ocrResult, { request = fetch, fmBaseUrl
   const fromReddit = isRedditText(fullText);
 
   const { title, body } = extractTitleAndBody(lines);
-  let label = title || (primaryPhone ? `Scam Number ${formatDisplayPhone(primaryPhone)}` : 'Scanned Case');
+  // Phone-app screenshots (Google Voice etc., Dec 13, 2026): OCR chrome like
+  // '.. 5G+' or 'Missed call ... availability_settings' is not case context.
+  // With no real context, use Andrew's defaults instead of inventing a story.
+  const chromeOnly = !fromReddit && (!title || title.length < 4 || /5G|availability|missed call|didn'?t ring/i.test(title) || /availability[_ ]settings|didn'?t ring/i.test(body));
+  let label = chromeOnly ? 'Missed Call' : (title || (primaryPhone ? `Scam Number ${formatDisplayPhone(primaryPhone)}` : 'Scanned Case'));
   label = label.slice(0, 100);
 
-  let reason = body;
+  let reason = chromeOnly ? '"Hello there, I missed a call from this number, and was just returning a callback"' : body;
   let generatedDescription = false;
   if (!reason || contextError(reason)) {
     reason = await generateDescriptionFromTitle(label, { request, fmBaseUrl });

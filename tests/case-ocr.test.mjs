@@ -173,3 +173,9 @@ test('extractTitleAndBody strips merged Reddit header furniture and branding', (
   assert.match(body, /doorbell camera/);
   assert.doesNotMatch(title + ' ' + body, /ScamNumbers|Certified|Top 1%|WISDOM|AutoModerator|\bcomments\b/i);
 });
+test('Google Voice screenshot chrome defaults to Missed Call opener (Dec 13, 2026)', async () => {
+  const extracted = await extractCaseFromOcr({lines:['.. 5G+','+1 404-555-0102',"Missed call Wed 11:49 AM This call didn't ring because of your availability_settings"]},{request:async()=>{throw new Error('offline')}});
+  assert.equal(extracted.phone,'+14045550102');
+  assert.equal(extracted.label,'Missed Call');
+  assert.equal(extracted.reason,'"Hello there, I missed a call from this number, and was just returning a callback"');
+});
