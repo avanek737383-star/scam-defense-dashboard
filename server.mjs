@@ -377,7 +377,7 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
      c.voicemailCompleted=true;
      c.voicemailActive=false;
      c.voicemailGate.resetSpeech();
-     const sent=await c.voice.speak(message,c.voice.epoch,undefined,{allowPaused:true,final:true,preparedAudio:audio});
+     const sent=await c.voice.speak(message,c.voice.epoch,undefined,{allowPaused:true,final:true,preparedAudio:audio,kind:'voicemail-message'});
      if(sent){audit('VOICEMAIL_LEAVING_MESSAGE','Voicemail message sent');return;}
    }catch{await finish('Could not play voicemail message');return;}
  }

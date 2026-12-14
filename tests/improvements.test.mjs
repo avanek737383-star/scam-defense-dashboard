@@ -352,3 +352,23 @@ test('batch 2: captions pace off the monitor audio clock, wheel steps drive the 
   assert.equal(html.includes('case-call-notes'), false, 'Post-call notes container must be removed from the case form');
   assert.ok(app.includes('pitchObserved'), 'The observed-pitch badge must render on flagged cases');
 });
+
+test('voicemail transcript is labeled system/persona, not a live conversation', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const [app, voice, server] = await Promise.all([
+    readFile(resolve(rootDir, 'public/app.js'), 'utf8'),
+    readFile(resolve(rootDir, 'voice-session.mjs'), 'utf8'),
+    readFile(resolve(rootDir, 'server.mjs'), 'utf8'),
+  ]);
+  assert.ok(voice.includes("role:'system',kind:'voicemail-system'"), 'beep line is a system event, not caller speech');
+  assert.ok(server.includes("kind:'voicemail-message'"), 'left message is tagged voicemail-message');
+  assert.ok(app.includes('⚙️ System') && app.includes('voicemail message') && app.includes('Over greeting'), 'UI labels system, message, and overlapped greeting rows');
+});
+
+test('answer wait: persona listens first, greeting only into silence', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const voice = await readFile(resolve(rootDir, 'voice-session.mjs'), 'utf8');
+  assert.ok(voice.includes('ANSWER_WAIT_MS=6000'), 'six-second listen-first window');
+  assert.ok(voice.includes('listening first'), 'status shows listening-first state');
+  assert.ok(voice.includes('this.beepLatched||this.beepVoicemailFired'), 'beep during wait suppresses greeting');
+});

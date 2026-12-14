@@ -66,6 +66,9 @@
 .transcript p.kind-speech{border-left-color:var(--lime);background:rgba(201,242,109,0.10);color:#f0f6e8}
 .transcript p.kind-unclear{border-left-color:var(--amber);background:rgba(245,184,75,0.08);color:#e3d5b8}
 .transcript p.kind-ai{border-left-color:#4a5c54;background:rgba(36,44,40,0.5);color:var(--text)}
+.transcript p.kind-system{border-left-color:var(--amber);background:rgba(245,184,75,0.08);color:#e3d5b8;font-style:italic}
+.transcript p.kind-voicemail-message{border-left:3px dashed var(--amber);background:rgba(245,184,75,0.10)}
+.transcript p.kind-voicemail-overlap{opacity:.75;border-left-style:dotted}
 .transcript-tag{display:inline-block;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;padding:2px 6px;border-radius:4px;margin-right:6px;vertical-align:middle}
 .vm-tag{background:#4a3617;color:var(--amber);border:1px solid #7a5924}
 .speech-tag{background:#1e331c;color:var(--lime);border:1px solid #365e30}

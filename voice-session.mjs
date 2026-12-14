@@ -1,5 +1,9 @@
 import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText } from './audio.mjs';
 
+// Answer wait (Andrew, Dec 14, 2026): persona does not speak on answer.
+// Listen first so the scammer (or voicemail greeting/beep) speaks first;
+// greeting only fires into sustained silence after this window.
+export const ANSWER_WAIT_MS=6000;
 export class VoiceSession {
   constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
     Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
@@ -90,11 +94,12 @@ export class VoiceSession {
   isSilentAnswer(){
     return !this.conversed&&this.callerTurns===0&&!this.everVoiced&&!this.beepLatched&&this.maxFarEnergy<250&&this.history.some(m=>m.role==='assistant');
   }
-  startGreeting(text=GREETING,delayMs=3500) {
+  startGreeting(text=GREETING,delayMs=ANSWER_WAIT_MS) {
+    if(delayMs>=ANSWER_WAIT_MS)this.emit('status',{status:'Answered — listening first, letting them speak…'});
     clearTimeout(this.greetingTimer);
     this.resumeCallerSilence();
     this.greetingTimer=setTimeout(()=>{
-      if(this.closed||this.mode!=='ai'||this.heardSpeech||this.history.length)return;
+      if(this.closed||this.mode!=='ai'||this.heardSpeech||this.history.length||this.beepLatched||this.beepVoicemailFired)return;
       // A fast carrier announcement (e.g. "mailbox is full") may already be
       // mid-transcription: never greet over it. Wait for the first turn to be
       // classified before speaking (hard cap so we never sit silent forever).
@@ -192,7 +197,7 @@ export class VoiceSession {
     if(tail)this.pendingQueue.push(tail);
     if(this.pendingQueue.length){void this.drain();return;}
     this.beepVoicemailFired=true;this.beepLatched=false;this.setMode('paused');
-    this.emit('transcript',{role:'caller',kind:'voicemail',text:'A voicemail beep was heard after the prompt; leaving the message after the beep.'});
+    this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail beep heard after the greeting prompt. This is a mailbox, not a live conversation — leaving the message after the beep.'});
     this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
     void Promise.resolve().then(()=>this.onVoicemail('Voicemail beep detected',{requireBeep:true})).catch(this.onError);
   }
@@ -430,7 +435,7 @@ export class VoiceSession {
       if(this.pendingQueue.length||this.pending)void this.drain();else if(!this.playing)this.armIdle();
     }
   }
-  async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false}={}) {
+  async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false,kind}={}) {
     const rateToUse = rate || this.profile?.rate || 148;
     let audio=preparedAudio||await this.tts(ttsText||text,{signal,voice:this.profile?.voice,rate:rateToUse});
     if(this.closed||signal?.aborted||epoch!==this.epoch||(this.mode!=='ai'&&!(allowPaused&&this.mode==='paused'))||!canPlay())return false;
@@ -438,7 +443,7 @@ export class VoiceSession {
     if(interim)audio=encodeMuLaw(decodeMuLaw(audio).map(v=>v*.6));
     if(remember)this.history.push({role:'assistant',content:text});this.history=this.history.slice(-12);
     const durationMs=Math.round(audio.length/8);
-    this.emit('transcript',{role:'ai',text,interim,durationMs});
+    this.emit('transcript',{role:'ai',text,interim,durationMs,...(kind?{kind}:{})});
     this.emit('transcript_start',{role:'ai',text,interim,durationMs});
     this.playing=true;this.finishing=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
     this.emit('status',{status:interim?'Thinking':'Speaking'});

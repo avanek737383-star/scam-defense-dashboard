@@ -857,9 +857,22 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
   const isVm=d.kind==='voicemail'||(d.role==='caller'&&d.kind!=='screening'&&isVoicemailText(d.text));
   const isUnclear=d.kind==='unclear';
   const isAi=d.role==='ai';
+  const isSystem=d.role==='system'||d.kind==='voicemail-system';
+  const isVmMessage=isAi&&d.kind==='voicemail-message';
   const transcriptText=d.role==='caller'?ScamPhoneFormat.matchTranscriptNumbers(d.text,targetPhone):d.text;
   const cleanText=censorProfanity(transcriptText);
-  if(isUnclear){
+  if(isSystem){
+    // Retro-label persona rows spoken before the beep: they went over the
+    // mailbox greeting, they were not heard by a person (Andrew, Dec 14).
+    for(const prev of transcript.querySelectorAll('p.kind-ai:not(.kind-voicemail-message)')){
+      if(prev.querySelector('.overlap-tag'))continue;
+      prev.classList.add('kind-voicemail-overlap');
+      prev.insertAdjacentHTML('afterbegin','<span class="transcript-tag overlap-tag">📼 Over greeting</span> ');
+    }
+    p.className='kind-system';
+    p.innerHTML=`<span class="transcript-tag system-tag">⚙️ System</span> <span class="transcript-body">${esc(cleanText)}</span>`;
+    transcript.append(p);
+  }else if(isUnclear){
     p.className='kind-unclear';
     p.innerHTML=`<span class="transcript-tag unclear-tag">⚠️ Unclear audio</span> <span class="transcript-body">${esc(cleanText)}</span>`;
     transcript.append(p);
@@ -868,10 +881,10 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     p.innerHTML=`<span class="transcript-tag vm-tag">${d.kind==='screening'?'☎️ Screening':'📼 Voicemail'}</span> <span class="transcript-body">${esc(cleanText)}</span>`;
     transcript.append(p);
   }else if(isAi){
-    p.className='kind-ai';
+    p.className=isVmMessage?'kind-ai kind-voicemail-message':'kind-ai';
     // Label with the persona of the call that produced this turn (stamped
     // server-side), not whichever persona the panel last displayed.
-    const speakerName=d.persona||(d.profile&&d.profile.name)||personaName;
+    const speakerName=(d.persona||(d.profile&&d.profile.name)||personaName)+(isVmMessage?' · voicemail message':'');
     if(!instant&&cleanText.length>3){
       p.innerHTML=`<strong class="transcript-speaker">${esc(speakerName)}:</strong> <span class="transcript-body"></span><span class="typing-cursor">▌</span>`;
       transcript.append(p);
