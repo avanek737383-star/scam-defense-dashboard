@@ -2,6 +2,10 @@ const $=s=>document.querySelector(s),esc=s=>String(s||'').replace(/[&<>"']/g,c=>
 let active=null,ws=null,audioContext=null,listening=true,playTimes={},nodes=new Set(),trialRecorder=null,trialStream=null,trialUrl=null,ringbackTimer=null,wakeLock=null,reconnectTimer=null;
 let currentWagonIndex=0,savedCases=[],twilioConfigured=false,systemStopped=false,calling=false,wagonSignature="",lastRemovedCase=null,editingCaseId=null,scrollIntent=0,restoredLastCall=false,lastCallSnapshot=null;
 let testSoundPlaying=false;
+// Andrew, Dec 14, 2026: call-monitor and test-sound volume +50% again
+// (monitor 2.25 -> 3.375, recorded test sound 0.9 -> 1.35). The synth
+// test fallback routes through monitorGain, so it inherits the raise.
+const MONITOR_GAIN=3.375,TEST_SOUND_GAIN=1.35;
 let audioEnabled=false,monitorGain=null,monitorAnalyser=null,audioResumePromise=null,lastAudioAt=0,lastScheduledAt=0,lastMonitorMessageAt=0,personaName="Arthur";
 const caseRepeatCounts=new Map(),caseDirectVm=new Map(),settingsSyncTimers=new Map(),settingsSyncSeq=new Map();
 try{
@@ -320,11 +324,57 @@ function getCardCenterOffset(track,card){
   return card.getBoundingClientRect().left-track.getBoundingClientRect().left+track.scrollLeft-(track.clientWidth-card.offsetWidth)/2;
 }
 
+// Smooth carousel motion (Andrew, Dec 14, 2026): native smooth scrollTo
+// fought scroll-snap and the settle timer, stuttering and sometimes
+// stopping mid-card. This rAF ease-out always lands exactly on target,
+// retargets smoothly if a new step arrives mid-flight (token cancel),
+// and disables snap only while animating so snap cannot pull it back.
+const trackAnimations=new WeakMap();
+function cancelTrackAnimation(track){
+  trackAnimations.set(track,(trackAnimations.get(track)||0)+1);
+  track.style.scrollSnapType='';
+}
+function animateTrackScroll(track,left,duration=340,onDone=null){
+  const token=(trackAnimations.get(track)||0)+1;
+  trackAnimations.set(track,token);
+  const startLeft=track.scrollLeft,delta=left-startLeft;
+  if(Math.abs(delta)<1||duration<=0||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    track.scrollLeft=left;track.style.scrollSnapType='';
+    if(onDone)onDone();
+    return;
+  }
+  track.style.scrollSnapType='none';
+  const start=performance.now();
+  const frame=now=>{
+    if(trackAnimations.get(track)!==token)return;
+    const t=Math.min(1,(now-start)/duration);
+    const eased=1-Math.pow(1-t,3);
+    track.scrollLeft=startLeft+delta*eased;
+    if(t<1)requestAnimationFrame(frame);
+    else{track.scrollLeft=left;track.style.scrollSnapType='';if(onDone)onDone();}
+  };
+  requestAnimationFrame(frame);
+}
+// Animate to the copy of the target card nearest the current position:
+// wrapping last->first (or first->last) slides one stride onto the clone
+// and recenters instantly, instead of flying backwards through every case.
+function animateToCard(track,cards,realCard){
+  const nearest=cards.reduce((best,card)=>
+    Math.abs(getCardCenterOffset(track,card)-track.scrollLeft)<Math.abs(getCardCenterOffset(track,best)-track.scrollLeft)?card:best,cards[0]);
+  animateTrackScroll(track,getCardCenterOffset(track,nearest),340,()=>{
+    if(nearest.dataset.clone)track.scrollLeft=getCardCenterOffset(track,realCard);
+  });
+  return nearest;
+}
+
 function scrollWagon(behavior='smooth'){
-  const track=$('#wagon-track'),card=track?.querySelector(`.wagon-card[data-index="${currentWagonIndex}"]:not([data-clone])`);
-  if(!card||!track.clientWidth)return;
+  const track=$('#wagon-track');
+  const cards=track?[...track.querySelectorAll(`.wagon-card[data-index="${currentWagonIndex}"]`)]:[];
+  const real=cards.find(c=>!c.dataset.clone);
+  if(!real||!track.clientWidth)return;
   // Scroll only this horizontal container; never move the document during refresh.
-  track.scrollTo({left:getCardCenterOffset(track,card),behavior});
+  if(behavior==='instant'){cancelTrackAnimation(track);track.scrollLeft=getCardCenterOffset(track,real);return;}
+  animateToCard(track,cards,real);
 }
 
 let currentTrashIndex=0,savedTrash=[],trashSignature="";
@@ -379,9 +429,12 @@ function setTrashIndex(idx){
 }
 
 function scrollTrash(behavior='smooth'){
-  const track=$('#trash-track'),card=track?.querySelector(`.wagon-card[data-trash-index="${currentTrashIndex}"]:not([data-clone])`);
-  if(!card||!track.clientWidth)return;
-  track.scrollTo({left:getCardCenterOffset(track,card),behavior});
+  const track=$('#trash-track');
+  const cards=track?[...track.querySelectorAll(`.wagon-card[data-trash-index="${currentTrashIndex}"]`)]:[];
+  const real=cards.find(c=>!c.dataset.clone);
+  if(!real||!track.clientWidth)return;
+  if(behavior==='instant'){cancelTrackAnimation(track);track.scrollLeft=getCardCenterOffset(track,real);return;}
+  animateToCard(track,cards,real);
 }
 
 function updateTrashSelection(){
@@ -875,7 +928,7 @@ function connect(){
       // suppressed to prevent glitchy flashing
     }
     if(d.type==='state_updated'){
-      if(d.message){message(d.message);if(/mailbox|purged|permanently deleted/i.test(d.message)){const cs=$('#call-status');if(cs)cs.textContent=d.message;}}
+      if(d.message){message(d.message);if(/mailbox|purged|permanently deleted|auto-binned|disconnected/i.test(d.message)){const cs=$('#call-status');if(cs)cs.textContent=d.message;}}
       void refresh();
     }
     if(d.type==='queue'){
@@ -993,7 +1046,7 @@ async function audioReady({gesture=false}={}){
     if(!audioContext||audioContext.state==='closed'){
       const Constructor=window.AudioContext||window.webkitAudioContext;
       audioContext=new Constructor({latencyHint:'interactive'});
-      monitorGain=audioContext.createGain();monitorGain.gain.value=2.25;
+      monitorGain=audioContext.createGain();monitorGain.gain.value=MONITOR_GAIN;
       monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
       audioContext.onstatechange=()=>{updateAudioHealth();if(audioContext?.state==='running')ensureKeepAlive();};
     }
@@ -1080,13 +1133,14 @@ async function testLiveSound(onDone){
   if(audioContext.state!=='running'){updateAudioHealth();if(onDone)onDone();return;}
   // The default test sound is the recorded effect in sounds/ (Andrew's
   // pick, Dec 8, 2026), baked at 60% volume and played at 0.9 gain
-  // (playback raised +50% at Andrew's request, Dec 8, 2026); the
+  // (playback raised +50% Dec 8 and again +50% Dec 14, 2026, to
+  // TEST_SOUND_GAIN=1.35); the
   // synthesized tone below remains
   // as the fallback if the file cannot be loaded or decoded. It plays
   // through the analyser tap, so it stays audible when Sound is off
   // (monitor bus muted) -- Test sound must work with Sound off, even
   // during a call (Andrew's rule, Dec 8, 2026).
-  if(await playSoundFile('/sounds/test-sound.mp3',0.9,{tapAnalyser:true,onEnded:onDone}))return;
+  if(await playSoundFile('/sounds/test-sound.mp3',TEST_SOUND_GAIN,{tapAnalyser:true,onEnded:onDone}))return;
   const t0=audioContext.currentTime+0.03;
   const master=audioContext.createGain();master.gain.value=1.2;
   const shaper=audioContext.createWaveShaper();const curve=new Float32Array(256);for(let i=0;i<256;i++){const x=i/128-1;curve[i]=Math.tanh(2.4*x);}shaper.curve=curve;
@@ -1118,7 +1172,7 @@ $('#enable-audio').onclick=()=>{
   audioEnabled=!audioEnabled;
   try{localStorage.setItem('scam-monitor-sound',audioEnabled?'on':'off');}catch{}
   if(audioEnabled){
-    if(monitorGain)monitorGain.gain.value=2.25;
+    if(monitorGain)monitorGain.gain.value=MONITOR_GAIN;
     void recoverMonitorAudio().then(()=>{if(active&&(callViews.get(active)?.callStatus||callViews.get(active)?.status)==='ringing')startRingback();});
   }else{
     if(monitorGain)monitorGain.gain.value=0;
@@ -1336,7 +1390,7 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
   const track=$(trackSelector);
   if(!track)return;
   let touchActive=false,touchStartX=0,touchStartY=0,touchStartTime=0,startScrollLeft=0,startSlotIndex=-1,gestureLockSlot=null,scrollTimer=null;
-  let wheelAccum=0,wheelAccumY=0,wheelLastAt=0,wheelStepped=false,animatingUntil=0;
+  let wheelAccum=0,wheelAccumY=0,wheelLastAt=0,wheelStepped=false,animatingUntil=0,wheelLockUntil=0,wheelPeak=0,wheelPrevAbs=0,wheelDecayed=false;
   const getSlots=()=>[...track.querySelectorAll('.wagon-card')];
   const findNearestSlot=(slots,centerX)=>{
     let bestIdx=-1,bestDist=Infinity;
@@ -1355,9 +1409,10 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     const slots=getSlots();
     if(!slots.length)return;
     let card,distance=0;
-    if(gestureLockSlot!==null&&slots[gestureLockSlot]){
-      card=slots[gestureLockSlot];
-      gestureLockSlot=null;
+    const lockedSlot=gestureLockSlot;
+    gestureLockSlot=null;
+    if(lockedSlot!==null&&slots[lockedSlot]){
+      card=slots[lockedSlot];
       const center=track.getBoundingClientRect().left+track.clientWidth/2;
       const rect=card.getBoundingClientRect();
       distance=Math.abs(rect.left+rect.width/2-center);
@@ -1374,7 +1429,7 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     if(card.dataset.clone){
       scrollToIndex('instant');
     }else if(distance>2){
-      track.scrollTo({left:getCardCenterOffset(track,card),behavior:'smooth'});
+      animateTrackScroll(track,getCardCenterOffset(track,card),260);
     }
   };
   // One gesture, one step — and the step actually moves the view. (The old
@@ -1387,45 +1442,61 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
     let pos=logical.indexOf(getIndex());if(pos<0)pos=0;
     const target=logical[(pos+dir+logical.length)%logical.length];
     setIndex(target);updateSelection();
-    const card=slots.find(s=>Number(s.dataset[indexAttr])===target&&!s.dataset.clone);
-    if(!card)return;
+    const copies=slots.filter(s=>Number(s.dataset[indexAttr])===target);
+    const real=copies.find(s=>!s.dataset.clone);
+    if(!real)return;
+    const card=copies.reduce((best,c)=>
+      Math.abs(getCardCenterOffset(track,c)-track.scrollLeft)<Math.abs(getCardCenterOffset(track,best)-track.scrollLeft)?c:best,copies[0]);
     gestureLockSlot=slots.indexOf(card);
-    animatingUntil=performance.now()+280;
+    animatingUntil=performance.now()+360;
+    wheelLockUntil=performance.now()+500;
     clearTimeout(scrollTimer);
-    track.scrollTo({left:getCardCenterOffset(track,card),behavior:'smooth'});
-    scrollTimer=setTimeout(settle,320);
+    animateTrackScroll(track,getCardCenterOffset(track,card),340);
+    scrollTimer=setTimeout(settle,400);
   };
   track.addEventListener('wheel',e=>{
     const slots=getSlots();
     if(slots.length<=1)return;
     const now=performance.now();
-    // Gesture segmentation (Andrew's retest, Dec 8, 2026): wheel events are
-    // grouped into gestures separated by quiet gaps (>220ms). A gesture may
-    // step the carousel at most ONCE, however long or strong it is -- the
-    // old fixed 650ms cooldown let a long swipe re-arm mid-gesture and fly
-    // several cards, while short swipes sometimes never registered at all.
-    if(now-wheelLastAt>220){wheelAccum=0;wheelAccumY=0;wheelStepped=false;}
-    wheelLastAt=now;
-    wheelAccum+=e.deltaX;wheelAccumY+=e.deltaY;
+    // One swipe, one case (Andrew's desktop retest, Dec 14, 2026): a tiny
+    // trackpad swipe flew through many cases and a later swipe sometimes
+    // locked up entirely. Causes: sparse momentum events each re-armed the
+    // old 220ms gesture window and stepped again, diagonal events escaped
+    // preventDefault and native-scrolled the track with momentum, and a
+    // momentum tail kept extending the gesture so the next deliberate
+    // swipe was swallowed as part of it.
+    // Fixes: normalize deltaMode (line/page wheels), own diagonal
+    // gestures, require a 450ms quiet gap to re-arm after a step, enforce
+    // a 500ms minimum between steps (a gesture that crosses the threshold
+    // during lockout is consumed, never fired late), and re-arm early on
+    // a fresh impulse (delta decayed, then jumps) or a direction reversal
+    // so a deliberate next swipe is not eaten by the momentum tail.
+    const unit=e.deltaMode===1?16:e.deltaMode===2?track.clientWidth:1;
+    const dx=e.deltaX*unit,dy=e.deltaY*unit,adx=Math.abs(dx);
+    if(wheelStepped&&wheelPeak>0&&adx<Math.max(3,wheelPeak*0.15))wheelDecayed=true;
+    const newImpulse=wheelStepped&&wheelDecayed&&adx>=12&&adx>wheelPrevAbs*2.5;
+    const reversal=wheelStepped&&wheelAccum!==0&&Math.sign(dx)!==Math.sign(wheelAccum)&&adx>=28&&now>=wheelLockUntil;
+    if(newImpulse||reversal||now-wheelLastAt>(wheelStepped?450:220)){
+      wheelAccum=0;wheelAccumY=0;wheelStepped=false;wheelPeak=0;wheelDecayed=false;
+    }
+    wheelLastAt=now;wheelPrevAbs=adx;wheelPeak=Math.max(wheelPeak,adx);
+    wheelAccum+=dx;wheelAccumY+=dy;
     const ax=Math.abs(wheelAccum),ay=Math.abs(wheelAccumY);
     if(Math.max(ax,ay)<2)return;
-    // Vertical-dominant gestures belong to the page: scrolling up and down
-    // over the cases scrolls the page, and must never slide the carousel
-    // sideways. Only a genuinely side-to-side gesture (deltaX dominant)
-    // is the carousel's to own. (Andrew's report, Dec 8, 2026.)
-    if(ay>ax)return;
-    // The carousel owns horizontal wheel gestures over it. Letting
-    // mixed-axis trackpad events scroll natively is what used to fling
-    // it several cards at once.
+    // Clearly vertical gestures belong to the page. Diagonal ones are the
+    // carousel's: letting their horizontal component native-scroll is what
+    // flung the track through cases on momentum.
+    if(ay>ax*1.4)return;
     e.preventDefault();
     if(wheelStepped)return;
-    if(ax>=40){
+    if(ax>=28){
       wheelStepped=true;
-      stepCarousel(Math.sign(wheelAccum),slots);
+      if(now>=wheelLockUntil)stepCarousel(Math.sign(wheelAccum),slots);
     }
   },{passive:false});
   track.addEventListener('touchstart',e=>{
     if(e.touches.length!==1)return;
+    cancelTrackAnimation(track);
     clearTimeout(scrollTimer);
     touchActive=true;
     gestureLockSlot=null;
@@ -1469,9 +1540,9 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
         if(Math.abs(track.scrollLeft-targetLeft)<=1){
           settle();
         }else{
-          animatingUntil=performance.now()+210;
-          track.scrollTo({left:targetLeft,behavior:'smooth'});
-          scrollTimer=setTimeout(settle,220);
+          animatingUntil=performance.now()+320;
+          animateTrackScroll(track,targetLeft,300);
+          scrollTimer=setTimeout(settle,360);
         }
         return;
       }
@@ -1483,9 +1554,13 @@ function bindSnappyCarousel({trackSelector,indexAttr,getIndex,setIndex,scrollToI
   track.addEventListener('touchend',onTouchEnd,{passive:true});
   track.addEventListener('touchcancel',onTouchEnd,{passive:true});
   track.addEventListener('scroll',()=>{
-    if(touchActive||gestureLockSlot!==null)return;
+    if(touchActive)return;
+    // Always (re)schedule settle, even with a gesture lock held: if the
+    // step timer was cleared by a rerender or another gesture, the lock
+    // must still expire instead of wedging the carousel (Dec 14, 2026).
     clearTimeout(scrollTimer);
-    scrollTimer=setTimeout(settle,90);
+    const wait=gestureLockSlot!==null?Math.max(90,animatingUntil-performance.now()+40):90;
+    scrollTimer=setTimeout(settle,wait);
   },{passive:true});
   track.addEventListener('scrollend',()=>{
     if(touchActive)return;

@@ -94,6 +94,19 @@ export function isFullMailboxText(text){
     || /\bnot accepting (?:any )?(?:more )?messages\b/i.test(t)
     || /\bcannot accept any more messages\b/i.test(t);
 }
+// Disconnected-number carrier announcements (Andrew, Dec 14, 2026; the
+// Roman Corbitt 404 case had to be binned by hand after one of these).
+// Match announcement phrasing only -- a live person saying a number is
+// "not available" is temporary and must not auto-bin the case.
+export function isDisconnectedNumberText(text){
+  const t=String(text||'').replace(/\s+/g,' ');
+  return /\b(?:number|subscriber|line)\b[^.]{0,80}\b(?:has been disconnected|is disconnected|disconnected or (?:is )?no longer in service|no longer in service|not in service|out of service|not a working number)\b/i.test(t)
+    || /\bhas been disconnected or is no longer in service\b/i.test(t)
+    || /\bno longer in service\b/i.test(t)
+    || /\bnot a working number\b/i.test(t)
+    || /\bcall cannot be completed as dialed\b/i.test(t)
+    || /\bplease check the number (?:and|then) (?:dial|try) again\b/i.test(t);
+}
 export function isHoldPrompt(text){if(!text)return false;return /\b(?:please\s+hold|hold\s+(?:on|the\s+line)|stay\s+on\s+the\s+line|hold\s+for\s+(?:our|the\s+next|a)\s+representative|next\s+available\s+(?:representative|agent|operator)|connect\s+you\s+with|transferring\s+you|transfer\s+your\s+call|your\s+call\s+is\s+important\s+to\s+us|all\s+(?:representatives|agents|operators)\s+are\s+(?:currently\s+)?busy|calls\s+are\s+recorded\s+for\s+quality|call\s+may\s+be\s+monitored|one\s+moment\s+please|locat(?:ed|ing)\s+your\s+file)\b/i.test(text);}
 export function isGoodbye(text){return /\b(?:goodbye|good-bye|bye(?: bye)?|have a (?:good|nice|great) (?:day|night|evening))\b/i.test(text);}
 

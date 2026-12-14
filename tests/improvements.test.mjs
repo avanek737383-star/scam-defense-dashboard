@@ -18,7 +18,8 @@ import {
   callerEnded,
   isIvrMenuText,
   isCallScreeningPrompt,
-  VoicemailGate
+  VoicemailGate,
+  isDisconnectedNumberText
 } from '../audio.mjs';
 import { createCallProfile } from '../call-profile.mjs';
 import { VoiceSession } from '../voice-session.mjs';
@@ -265,6 +266,42 @@ test('UI provides desktop-only editable stepper, mobile keypad prevention, and o
   assert.match(css, /@media\(max-width:800px\)\{[\s\S]*?\.call-stepper input\.step-count-input\{pointer-events:none/, 'Mobile stepper input must block touch focus/keypad');
 });
 
+
+test('disconnected announcement detection for auto-bin (Dec 14, 2026)',()=>{
+  assert.equal(isDisconnectedNumberText("We're sorry, the number you have dialed is no longer in service."),true);
+  assert.equal(isDisconnectedNumberText('This number has been disconnected or is no longer in service. Goodbye.'),true);
+  assert.equal(isDisconnectedNumberText('Your call cannot be completed as dialed. Please check the number and dial again.'),true);
+  assert.equal(isDisconnectedNumberText('The subscriber you have dialed is not in service.'),true);
+  assert.equal(isDisconnectedNumberText('This is not a working number.'),true);
+  // Temporary / live-person phrasing must not auto-bin.
+  assert.equal(isDisconnectedNumberText('The person you are trying to reach is not available. Please leave a message.'),false);
+  assert.equal(isDisconnectedNumberText('Hello, this is the claims department. How can I help you?'),false);
+  assert.equal(isDisconnectedNumberText(''),false);
+});
+
+test('desktop carousel momentum debounce and +50% test/call volume (Dec 14, 2026)', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const app = await readFile(resolve(rootDir, 'public/app.js'), 'utf8');
+  const css = await readFile(resolve(rootDir, 'public/style.css'), 'utf8');
+  // Sparse momentum events must not re-arm and step again: 450ms quiet
+  // gap after a step plus a 500ms minimum between steps, consumed if the
+  // threshold crosses during lockout.
+  assert.ok(app.includes('wheelLockUntil=performance.now()+500'), 'Wheel steps need a momentum lockout');
+  assert.ok(app.includes('now-wheelLastAt>(wheelStepped?450:220)'), 'Re-arm after a step needs a long quiet gap');
+  assert.ok(app.includes('newImpulse'), 'A fresh impulse must re-arm so the next swipe is not eaten by momentum');
+  assert.ok(app.includes('e.deltaMode===1?16'), 'Line-mode wheel deltas must be normalized');
+  assert.match(css, /@media\(min-width:801px\)\{\.wagon-track\{overflow-x:hidden/, 'Desktop track must not native-scroll on momentum');
+  // Call monitor 2.25 -> 3.375 and test sound 0.9 -> 1.35 (+50% each).
+  assert.ok(app.includes('MONITOR_GAIN=3.375'), 'Call monitor gain must be +50%');
+  assert.ok(app.includes('TEST_SOUND_GAIN=1.35'), 'Test sound gain must be +50%');
+  assert.equal(app.includes('monitorGain.gain.value=2.25'), false, 'Old monitor gain must be gone');
+  // Smooth motion: eased rAF animation, clone-aware wrap (one stride,
+  // never fly backwards through every case), cancellable on touch grab.
+  assert.ok(app.includes('function animateTrackScroll('), 'Carousel must animate with eased rAF, not native smooth scroll');
+  assert.ok(app.includes('1-Math.pow(1-t,3)'), 'Carousel animation must ease out');
+  assert.ok(app.includes('function animateToCard('), 'Wrap must slide onto the nearest clone and recenter');
+  assert.ok(app.includes('cancelTrackAnimation(track)'), 'Touch grab / instant scroll must cancel a running animation');
+});
 
 test('evening batch: IVR language choice wins and negated hang-up is not a farewell', () => {
   assert.equal(

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {purgeCaseRecord,detectObservedPitch} from '../case-notes.mjs';
+import {purgeCaseRecord,binCaseRecord,detectObservedPitch} from '../case-notes.mjs';
 
 test('purgeCaseRecord removes a case permanently from cases or the bin',()=>{
   const lists={cases:[{id:'a'},{id:'b'}],trash:[{id:'c'}]};
@@ -25,3 +25,15 @@ test('observed pitch flags only a clear multi-marker pitch by the callee',()=>{
   assert.equal(detectObservedPitch(aiOnly).pitched,false,'persona lines never count');
 });
 
+
+test('binCaseRecord auto-bins to the recycle bin permanently, records kept',()=>{
+  const lists={cases:[{id:'a'},{id:'roman-404',label:'Roman Corbitt'}],trash:[]};
+  const moved=binCaseRecord(lists,'roman-404','Number disconnected / no longer in service',new Date('2026-12-14T23:49:00Z'));
+  assert.equal(moved.id,'roman-404');
+  assert.deepEqual(lists.cases.map(x=>x.id),['a']);
+  assert.deepEqual(lists.trash.map(x=>x.id),['roman-404']);
+  assert.equal(moved.archivedAt,'2026-12-14T23:49:00.000Z');
+  assert.match(moved.autoBinnedReason,/disconnected/);
+  assert.equal(binCaseRecord(lists,'roman-404'),null,'already binned is a no-op');
+  assert.equal(binCaseRecord(lists,'missing'),null);
+});

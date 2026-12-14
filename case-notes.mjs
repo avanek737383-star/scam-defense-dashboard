@@ -18,6 +18,25 @@ export function purgeCaseRecord(lists,caseId){
   return null;
 }
 
+// Move a case to the Recycle Bin (Inactive numbers) automatically, e.g.
+// a disconnected / no-longer-in-service announcement (Andrew, Dec 14,
+// 2026). Unlike purgeCaseRecord this keeps the case and its call records
+// in the bin permanently until Andrew restores or empties it. Returns the
+// moved item, or null if it was not an active case.
+export function binCaseRecord(lists,caseId,reason='Auto-binned',now=new Date()){
+  if(!lists||!caseId)return null;
+  if(!Array.isArray(lists.cases))lists.cases=[];
+  if(!Array.isArray(lists.trash))lists.trash=[];
+  if(lists.trash.some(item=>item?.id===caseId))return null;
+  const idx=lists.cases.findIndex(item=>item?.id===caseId);
+  if(idx<0)return null;
+  const [item]=lists.cases.splice(idx,1);
+  item.archivedAt=now.toISOString();
+  item.autoBinnedReason=reason;
+  lists.trash.unshift(item);
+  return item;
+}
+
 // Conservative observed-pitch detection over the callee's own transcript
 // turns. Voicemail prompts, screening prompts, and unclear audio are never
 // the callee pitching. A case is only flagged when at least two distinct

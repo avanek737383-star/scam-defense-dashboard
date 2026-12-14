@@ -8,10 +8,10 @@ import {spawn} from 'node:child_process';
 import {WebSocketServer,WebSocket} from 'ws';
 import {VoiceSession} from './voice-session.mjs';
 import {applyCarrierStatus} from './call-state.mjs';
-import {purgeCaseRecord,detectObservedPitch} from './case-notes.mjs';
+import {purgeCaseRecord,binCaseRecord,detectObservedPitch} from './case-notes.mjs';
 import {availableVoiceProfiles,createCallProfile,contextError,getCallbackMessage} from './call-profile.mjs';
 import {PacedMonitorAudio} from './monitor-audio.mjs';
-import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber,isFullMailboxText} from './audio.mjs';
+import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber,isFullMailboxText,isDisconnectedNumberText} from './audio.mjs';
 import {runImageOcr,extractCaseFromOcr} from './case-ocr.mjs';
 export {normalizePhoneNumber};
 const root=fileURLToPath(new URL('.',import.meta.url)),dataDir=process.env.DATA_DIR||join(root,'data');
@@ -100,6 +100,9 @@ function broadcast(callId,event){
      // the moment it lands instead of launching more calls at a full box
      // (Andrew, Dec 12, 2026).
      if(event.role==='caller'&&hasFullMailboxText(joinedTranscriptText(c))){cancelServerQueue('Remote mailbox is full');purgeFullMailboxCase(c.caseId,'Remote mailbox full');} // purge even for a single call, not only queued runs (Dec 12, 2026)
+     // Disconnected announcement: auto-bin to Inactive numbers the moment
+     // the segment lands, no manual binning (Andrew, Dec 14, 2026).
+     if(event.role==='caller'&&hasDisconnectedText(joinedCallerText(c)))autoBinDisconnectedCase(c.caseId);
    }
    if(event.type==='status')c.activity=['queued','initiated','ringing','in-progress','completed','failed','busy','no-answer','canceled'].includes(event.status)?'':event.status;
    c.revision=(c.revision||0)+1;event={...callSnapshot(c),...event,callStatus:c.status,revision:c.revision};
@@ -203,7 +206,29 @@ function purgeFullMailboxCase(caseId, reason='Remote mailbox is full') {
   }
 }
 
+const joinedCallerText=c=>(c?.transcript||[]).filter(t=>t.role==='caller').map(t=>t.text||'').join(' ');
+function hasDisconnectedText(value){return isDisconnectedNumberText(value);}
+// Auto-bin (Andrew, Dec 14, 2026): a disconnected / no-longer-in-service
+// announcement moves the case to Inactive numbers permanently -- it stays
+// in the recycle bin with its records until Andrew restores or empties
+// it -- and cancels any repeat queue so we stop dialing a dead number.
+function autoBinDisconnectedCase(caseId,reason='Number disconnected / no longer in service'){
+  if(!caseId)return false;
+  if(serverQueue.caseId===caseId)cancelServerQueue(reason);
+  const moved=binCaseRecord(store,caseId,reason);
+  if(!moved)return false;
+  void persist();
+  audit('CASE_AUTO_BINNED',`${moved.label} (${reason} — moved to Inactive numbers)`,{case:caseSnapshot(moved)});
+  broadcastAll({type:'state_updated',message:`${moved.label} number disconnected / no longer in service — auto-binned to Inactive numbers.`});
+  return true;
+}
+
 function checkQueueAdvance(endedCall){
+  if(hasDisconnectedText(joinedCallerText(endedCall))){
+    cancelServerQueue('Number disconnected / no longer in service');
+    autoBinDisconnectedCase(endedCall?.caseId);
+    return;
+  }
   const hasFullMailbox=hasFullMailboxText((endedCall?.reason||'')+' '+joinedTranscriptText(endedCall));
   if(hasFullMailbox){
     cancelServerQueue('Remote mailbox is full');
@@ -221,6 +246,7 @@ function checkQueueAdvance(endedCall){
     if(!serverQueue.active||serverQueue.remaining<=0)return;
     // Recheck at launch time: a full-mailbox segment may have landed during
     // the 2.5s wait, after the ended-call check already passed.
+    if([...calls.values()].some(c=>c.caseId===serverQueue.caseId&&hasDisconnectedText(joinedCallerText(c)))){cancelServerQueue('Number disconnected / no longer in service');autoBinDisconnectedCase(serverQueue.caseId);return;}
     if([...calls.values()].some(c=>c.caseId===serverQueue.caseId&&hasFullMailboxText(joinedTranscriptText(c)))){cancelServerQueue('Remote mailbox is full');purgeFullMailboxCase(serverQueue.caseId,'Remote mailbox full');return;}
     const targetCase=store.cases.find(x=>x.id===serverQueue.caseId);
     if(!targetCase){cancelServerQueue('Target case not found');return;}
@@ -270,17 +296,25 @@ async function endCall(c,reason='Call ended by operator') {
    c.ended=true;if(!c.status||c.status==='requesting')c.status='completed';c.reason=reason;
    await c.voice?.finalizeTranscript?.({notifyVoicemail:false}).catch(()=>{});
    const silentReason=classifySilentAnswer(c);if(silentReason&&!/operator|dashboard shut down/i.test(c.reason))c.reason=silentReason;
-   if(hasFullMailboxText(joinedTranscriptText(c))&&!/mailbox is full/i.test(c.reason))c.reason='Remote mailbox is full; no message left';
+   if(hasDisconnectedText(joinedCallerText(c)))c.reason='Number disconnected / no longer in service — auto-binned to Inactive numbers';
+   else if(hasFullMailboxText(joinedTranscriptText(c))&&!/mailbox is full/i.test(c.reason))c.reason='Remote mailbox is full; no message left';
    c.voice?.close();c.ws?.close();
    broadcast(c.id,{type:'ended',status:c.status,reason:c.reason});
    await logCallSummary(c);audit('CALL_ENDED',c.reason);await release();
-   if(hasFullMailboxText(joinedTranscriptText(c)))purgeFullMailboxCase(c.caseId,'Remote mailbox full');
+   if(hasDisconnectedText(joinedCallerText(c)))autoBinDisconnectedCase(c.caseId);
+   else if(hasFullMailboxText(joinedTranscriptText(c)))purgeFullMailboxCase(c.caseId,'Remote mailbox full');
    checkQueueAdvance(c);
  })();
  try{return await c.ending;}finally{c.ending=null;}
 }
 async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=false}={}) {
  const finish=reason=>endCall(c,reason);
+ if(hasDisconnectedText(text)||hasDisconnectedText(joinedCallerText(c))){
+   audit('DISCONNECTED_NUMBER','Announcement heard; no message attempted, case auto-binned');
+   autoBinDisconnectedCase(c.caseId);
+   await finish('Number disconnected / no longer in service — auto-binned to Inactive numbers; no message left');
+   return;
+ }
  if(hasFullMailboxText(text)){
    audit('VOICEMAIL_FULL','No message attempted');
    purgeFullMailboxCase(c.caseId, 'Remote mailbox full');
@@ -332,6 +366,12 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
    while(Date.now()<settleUntil&&c.voicemailActive&&!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN)await new Promise(r=>setTimeout(r,100));
    if(c.ended||c.ending||ws.readyState!==WebSocket.OPEN||!c.voice||c.voice.closed||!c.voicemailActive)return;
    if(c.voicemailGate.speechMs>=200){/* Prompt resumed: false beep or greeting still talking. Invalidate beep and wait for a genuine one; never talk over it (Dec 13, 2026). */ c.voicemailGate.sawBeep=false;c.voicemailGate.beepEnded=false;c.voicemailGate.beepDone=false;c.voicemailGate.resetQuiet();continue;}
+   if(hasDisconnectedText(joinedCallerText(c))){
+     c.voicemailActive=false;
+     autoBinDisconnectedCase(c.caseId);
+     await finish('Number disconnected / no longer in service — auto-binned to Inactive numbers; no message left');
+     return;
+   }
    try{
      c.voice.stopVoicemailCapture?.();
      c.voicemailCompleted=true;
@@ -413,7 +453,7 @@ const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'h
    await persist();audit('CASE_UPDATED',c.label);return json(res,200,c);
  }
  if(req.method==='DELETE'&&url.pathname.startsWith('/api/cases/')){const caseId=url.pathname.slice('/api/cases/'.length);const item=store.cases.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found'});store.cases=store.cases.filter(c=>c.id!==caseId);item.archivedAt=new Date().toISOString();if(!store.trash)store.trash=[];store.trash.unshift(item);await persist();audit('CASE_TRASHED',item.label,{case:caseSnapshot(item)});return json(res,200,{ok:true,archived:true});}
- if(req.method==='POST'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/restore')){const caseId=url.pathname.slice('/api/cases/'.length, -'/restore'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found in recycle bin'});store.trash=store.trash.filter(c=>c.id!==caseId);const snapshot=caseSnapshot(item);delete item.archivedAt;store.cases.unshift(item);await persist();audit('CASE_RESTORED',item.label,{case:snapshot});return json(res,200,{ok:true,restored:true});}
+ if(req.method==='POST'&&url.pathname.startsWith('/api/cases/')&&url.pathname.endsWith('/restore')){const caseId=url.pathname.slice('/api/cases/'.length, -'/restore'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Case not found in recycle bin'});store.trash=store.trash.filter(c=>c.id!==caseId);const snapshot=caseSnapshot(item);delete item.archivedAt;delete item.autoBinnedReason;store.cases.unshift(item);await persist();audit('CASE_RESTORED',item.label,{case:snapshot});return json(res,200,{ok:true,restored:true});}
  if(req.method==='DELETE'&&url.pathname.startsWith('/api/trash/')){const caseId=url.pathname.slice('/api/trash/'.length);if(!store.trash)store.trash=[];const item=store.trash.find(c=>c.id===caseId);if(!item)return json(res,404,{error:'Item not found'});store.trash=store.trash.filter(c=>c.id!==caseId);await persist();await deleteCaseRecords([caseId]);audit('CASE_DELETED',item.label,{case:caseSnapshot(item)});return json(res,200,{ok:true});}
  if(req.method==='DELETE'&&url.pathname==='/api/trash'){const destroyed=store.trash.map(caseSnapshot);const deleted=destroyed.map(item=>item.id);store.trash=[];await persist();await deleteCaseRecords(deleted);audit('TRASH_EMPTIED',destroyed.length?destroyed.length+' case'+(destroyed.length===1?'':'s')+' permanently deleted: '+destroyed.map(item=>item.label).join(', '):'Trash emptied (no cases)',{cases:destroyed});return json(res,200,{ok:true});}
  if(req.method==='POST'&&url.pathname==='/api/calls'){
@@ -484,7 +524,7 @@ const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'h
  }catch(e){console.error('Request handler error:',e);if(!res.headersSent)json(res,e.status||500,{error:e.message||'Request failed'});else res.end();}});
 const webhook=http.createServer(async(req,res)=>{try{if(req.method!=='POST')return json(res,404,{error:'Not found'});const url=new URL(req.url,'http://localhost');if(!['/twilio/voice/incoming','/twilio/voice/outbound','/twilio/voice/status'].includes(url.pathname))return json(res,404,{error:'Not found'});const params=Object.fromEntries(new URLSearchParams((await body(req,64000)).toString()));if(!signature(req,params))return json(res,403,{error:'Invalid Twilio signature'});if(params.AccountSid!==process.env.TWILIO_ACCOUNT_SID)return json(res,403,{error:'Wrong account'});
  if(url.pathname==='/twilio/voice/incoming'){if(store.stopped)return twiml(res,'<Hangup/>');const c={id:crypto.randomUUID(),caseId:null,phone:params.From||'Unknown',label:'Inbound: '+(params.From||'Unknown'),startedAt:new Date().toISOString(),nonce:crypto.randomBytes(32).toString('hex'),status:'in-progress',ended:false,transcript:[],direction:'inbound'};c.sid=params.CallSid;calls.set(c.id,c);audit('INBOUND_CALL_RECEIVED',c.phone);const wsUrl=publicBase().replace(/^https:/,'wss:')+'/twilio/media';return twiml(res,`<Connect><Stream url="${xml(wsUrl)}"><Parameter name="id" value="${xml(c.id)}"/><Parameter name="nonce" value="${c.nonce}"/></Stream></Connect><Hangup/>`);}const c=calls.get(url.searchParams.get('id'));if(!c||c.ended||store.stopped)return twiml(res,'<Hangup/>');if(c.sid&&c.sid!==params.CallSid)return json(res,403,{error:'Wrong call'});if(!c.sid)c.sid=params.CallSid;
- if(url.pathname==='/twilio/voice/status'){if(!applyCarrierStatus(c,params.CallStatus,params.SequenceNumber))return json(res,200,{ok:true,ignored:true});const dur=Number(params.CallDuration||params.Duration||0);let reason='';let hasFullMailbox=hasFullMailboxText(joinedTranscriptText(c));if(c.status==='busy')reason='Line busy / call rejected by remote carrier';else if(c.status==='no-answer')reason='No answer from remote number';else if(c.status==='failed')reason='Call failed (inactive or invalid number)';else if(c.status==='canceled')reason='Call was canceled';else if(hasFullMailbox)reason='Remote mailbox is full ('+(dur?dur+'s':c.status)+')';else if(c.status==='completed'&&dur<=2&&(!c.transcript||c.transcript.length===0))reason='Line disconnected immediately by remote carrier (inactive or shut down number)';else reason='Call ended ('+(dur?dur+'s':c.status)+')';broadcast(c.id,{type:'status',status:c.status,reason,duration:dur});if(['completed','failed','busy','no-answer','canceled'].includes(c.status)){c.ended=true;c.reason=reason;c.cancelVoicemail?.();await c.voice?.finalizeTranscript?.({notifyVoicemail:false}).catch(()=>{});hasFullMailbox=hasFullMailboxText(joinedTranscriptText(c));const silentReason=c.status==='completed'?classifySilentAnswer(c,dur):null;if(silentReason)c.reason=silentReason;else if(hasFullMailbox&&!/mailbox is full/i.test(c.reason))c.reason='Remote mailbox is full ('+(dur?dur+'s':c.status)+')';c.voice?.close();c.ws?.close();broadcast(c.id,{type:'ended',status:c.status,reason:c.reason,duration:dur});await logCallSummary(c);await release();if(hasFullMailbox)purgeFullMailboxCase(c.caseId,'Remote mailbox full');checkQueueAdvance(c);}audit('CALL_STATUS',c.status+(reason?': '+reason:''));return json(res,200,{ok:true});}
+ if(url.pathname==='/twilio/voice/status'){if(!applyCarrierStatus(c,params.CallStatus,params.SequenceNumber))return json(res,200,{ok:true,ignored:true});const dur=Number(params.CallDuration||params.Duration||0);let reason='';let hasFullMailbox=hasFullMailboxText(joinedTranscriptText(c));if(c.status==='busy')reason='Line busy / call rejected by remote carrier';else if(c.status==='no-answer')reason='No answer from remote number';else if(c.status==='failed')reason='Call failed (inactive or invalid number)';else if(c.status==='canceled')reason='Call was canceled';else if(hasFullMailbox)reason='Remote mailbox is full ('+(dur?dur+'s':c.status)+')';else if(c.status==='completed'&&dur<=2&&(!c.transcript||c.transcript.length===0))reason='Line disconnected immediately by remote carrier (inactive or shut down number)';else reason='Call ended ('+(dur?dur+'s':c.status)+')';broadcast(c.id,{type:'status',status:c.status,reason,duration:dur});if(['completed','failed','busy','no-answer','canceled'].includes(c.status)){c.ended=true;c.reason=reason;c.cancelVoicemail?.();await c.voice?.finalizeTranscript?.({notifyVoicemail:false}).catch(()=>{});hasFullMailbox=hasFullMailboxText(joinedTranscriptText(c));const hasDisconnected=hasDisconnectedText(joinedCallerText(c));const silentReason=c.status==='completed'?classifySilentAnswer(c,dur):null;if(silentReason)c.reason=silentReason;if(hasDisconnected)c.reason='Number disconnected / no longer in service — auto-binned to Inactive numbers';else if(hasFullMailbox&&!/mailbox is full/i.test(c.reason))c.reason='Remote mailbox is full ('+(dur?dur+'s':c.status)+')';c.voice?.close();c.ws?.close();broadcast(c.id,{type:'ended',status:c.status,reason:c.reason,duration:dur});await logCallSummary(c);await release();if(hasDisconnected)autoBinDisconnectedCase(c.caseId);else if(hasFullMailbox)purgeFullMailboxCase(c.caseId,'Remote mailbox full');checkQueueAdvance(c);}audit('CALL_STATUS',c.status+(reason?': '+reason:''));return json(res,200,{ok:true});}
  // Connect the called party directly to the AI stream. Do not Dial the same target again.
  const wsUrl=publicBase().replace(/^https:/,'wss:')+'/twilio/media';return twiml(res,`<Connect><Stream url="${xml(wsUrl)}"><Parameter name="id" value="${xml(c.id)}"/><Parameter name="nonce" value="${c.nonce}"/></Stream></Connect><Hangup/>`);
  }catch(e){json(res,500,{error:'Webhook failed'});audit('WEBHOOK_ERROR');}});
@@ -494,7 +534,7 @@ mediaWss.on('connection',ws=>{let c;const deadline=setTimeout(()=>ws.close(1008,
 
  else if(c&&msg.event==='media'&&msg.media?.track==='inbound'){const b=Buffer.from(msg.media.payload||'','base64');if(b.length<=8000){c.voicemailGate.feed(b);c.voicemailListener?.();c.voice?.receive(b);if(c.voice)c.voiceStats=c.voice.audioStats();}}
  else if(c&&msg.event==='mark')c.voice?.markPlayed(msg.mark?.name);else if(msg.event==='stop')ws.close();}catch{ws.close(1008,'Invalid message');}});
- ws.on('close',()=>{clearTimeout(deadline);if(c){c.cancelVoicemail?.();const v=c.voice;c.ws=null;void (async()=>{await v?.finalizeTranscript?.({notifyVoicemail:!c.ending}).catch(()=>{});if(hasFullMailboxText(joinedTranscriptText(c)))purgeFullMailboxCase(c.caseId,'Remote mailbox full');v?.close();if(c.voice===v)c.voice=null;})();if(!c.ended){c.status='audio-disconnected';broadcast(c.id,{type:'status',status:c.status});}void release();}});
+ ws.on('close',()=>{clearTimeout(deadline);if(c){c.cancelVoicemail?.();const v=c.voice;c.ws=null;void (async()=>{await v?.finalizeTranscript?.({notifyVoicemail:!c.ending}).catch(()=>{});if(hasDisconnectedText(joinedCallerText(c)))autoBinDisconnectedCase(c.caseId);else if(hasFullMailboxText(joinedTranscriptText(c)))purgeFullMailboxCase(c.caseId,'Remote mailbox full');v?.close();if(c.voice===v)c.voice=null;})();if(!c.ended){c.status='audio-disconnected';broadcast(c.id,{type:'status',status:c.status});}void release();}});
 });
 const monitorWss=new WebSocketServer({noServer:true,maxPayload:16000});
 server.on('upgrade',(req,socket,head)=>{const url=new URL(req.url,'http://localhost');if(url.pathname!=='/monitor'||!auth(req)||!validOrigin(req)||!calls.has(url.searchParams.get('id'))){socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');return;}monitorWss.handleUpgrade(req,socket,head,ws=>monitorWss.emit('connection',ws,req,url.searchParams.get('id')));});

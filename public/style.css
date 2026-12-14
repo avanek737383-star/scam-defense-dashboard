@@ -7,6 +7,10 @@
 .wagon-arrow:hover{background:var(--lime);color:#101214}
 .wagon-track{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding:8px 0 14px;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;scrollbar-width:none;-ms-overflow-style:none;overscroll-behavior-x:contain;position:relative;overflow-y:hidden}
 .wagon-track::-webkit-scrollbar{display:none;width:0;height:0}
+/* Desktop: swipe steps one case via the wheel handler; native momentum
+   scrolling must never move the track itself (Andrew, Dec 14, 2026).
+   Programmatic scrollTo still works with overflow hidden. */
+@media(min-width:801px){.wagon-track{overflow-x:hidden;scroll-snap-type:none}}
 .wagon-card{flex:0 0 100%;max-width:100%;scroll-snap-align:center;background:#131618;border:2px solid #2b3035;border-radius:10px;padding:18px 20px;display:flex;flex-direction:column;justify-content:space-between;min-height:280px;transition:border-color .15s ease,background-color .15s ease;box-shadow:0 8px 24px rgba(0,0,0,0.35);scroll-snap-stop:always;box-sizing:border-box}
 .wagon-card.active{border-color:var(--lime);background:#171d17;box-shadow:0 8px 30px rgba(201,242,109,0.15)}
 .wagon-card.is-reddit.active{border-color:var(--reddit);background:#1e1714;box-shadow:0 8px 30px rgba(255,107,53,0.16)}
