@@ -288,7 +288,7 @@ export class EndpointDetector {
 // A soft inhale: band-limited noise with a swell envelope, generated in-process
 // so it can play instantly (no synthesis latency). Used between sentences inside
 // a spoken line and as the first sound after a caller pauses.
-export function breathPcm(seconds=0.4,peak=1600,release=0.5){
+export function breathPcm(seconds=0.65,peak=1600,release=0.5){
   const n=Math.max(1,Math.round(seconds*8000)),pcm=new Int16Array(n);let lp=0;
   for(let i=0;i<n;i++){const t=i/n;let env;
     if(t<0.35)env=Math.sin((Math.PI/2)*(t/0.35));
@@ -299,7 +299,7 @@ export function breathPcm(seconds=0.4,peak=1600,release=0.5){
 }
 let breathCache=null;
 export function breathAudio(){
-  if(!breathCache)breathCache=encodeMuLaw(breathPcm(0.55,1400));
+  if(!breathCache)breathCache=encodeMuLaw(breathPcm(0.9,1400)); // longer, still quiet (Andrew live test, Dec 14, 2026)
   return breathCache;
 }
 const CALL_FILTER='volume=2dB,alimiter=limit=0.85:level=false';
@@ -345,7 +345,7 @@ function edgeRateFor(rate){const pct=Math.max(-50,Math.min(50,Math.round((Number
 async function renderSay(dir,text,voice,rate,signal){
   const aiff=join(dir,'speech.aiff');await run('/usr/bin/say',['-v',voice,'-r',String(rate),'-o',aiff,'--',text],{signal,timeout:20000});
   const raw=join(dir,'speech.mulaw');await run(FFMPEG_BIN,['-y','-v','error','-i',aiff,'-ar','8000','-ac','1','-af',CALL_FILTER,'-f','mulaw',raw],{signal,timeout:15000});
-  const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.45,1300,0.1)),body]);
+  const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.75,1300,0.1)),body]);
 }
 async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
   const ev=voiceOverride||edgeVoiceFor(voice),er=edgeRateFor(rate);
@@ -357,8 +357,8 @@ async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
     // so a multi-sentence reply sounds like one person talking.
     const sentences=chunks[i].split(/(?<=[.!?])\s+/).map(s=>s.trim()).filter(Boolean);
     for(let j=0;j<sentences.length;j++){
-      if(!started){const lw=join(dir,`lead${n++}.wav`);await writeFile(lw,wav(breathPcm(0.45,1300,0.1)));wavs.push(lw);started=true;}
-      if(j>0){const bw=join(dir,`breath${n++}.wav`);await writeFile(bw,wav(breathPcm(0.4,1100,0.15)));wavs.push(bw);}
+      if(!started){const lw=join(dir,`lead${n++}.wav`);await writeFile(lw,wav(breathPcm(0.75,1300,0.1)));wavs.push(lw);started=true;}
+      if(j>0){const bw=join(dir,`breath${n++}.wav`);await writeFile(bw,wav(breathPcm(0.65,1100,0.15)));wavs.push(bw);}
       const mp3=join(dir,`part${n}.mp3`),w=join(dir,`part${n}.wav`);n++;
       await run(EDGE_TTS_BIN,['-m','edge_tts','--voice',ev,`--rate=${er}`,`--text=${sentences[j]}`,'--write-media',mp3],{signal,timeout:30000});
       await run(FFMPEG_BIN,['-y','-v','error','-i',mp3,'-ar','8000','-ac','1',w],{signal,timeout:15000});

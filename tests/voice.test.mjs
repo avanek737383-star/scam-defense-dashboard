@@ -289,8 +289,8 @@ test('voicemail gate: prompt, long quiet, and a repeated prompt never open the b
 });
 test('breaths are long and unhurried, not a sprint uphill',()=>{
   assert.equal(breathPcm(0.9).length,7200);
-  assert.ok(breathAudio().length<=4800,'pause breath should be short and quiet (Dec 13, 2026)');
-  assert.ok(Math.max(...[...breathPcm(0.55,1400)].map(Math.abs))<2500,'breath peak must stay well under speech');
+  assert.equal(breathAudio().length,7200,'pause breath should run 0.9s (Andrew live test, Dec 14, 2026)');
+  assert.ok(Math.max(...[...breathPcm(0.9,1400)].map(Math.abs))<2500,'longer breath peak must stay well under speech');
 });
 
 test('long IVR-style utterances endpoint on a short pause; short turns keep the full wait',()=>{
