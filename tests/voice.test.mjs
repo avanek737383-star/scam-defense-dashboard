@@ -183,6 +183,7 @@ test('goodbye waits for carrier playback then ends the conversation without answ
 test('silence reminder starts after playback, happens once, and cancels on caller speech',async()=>{
   const events=[];
   const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),idleMs:15,tts:async()=>spoken});
+  v.maxFarEnergy=600; // far audio arrived but no turn yet: idle reminder, not silent-answer counter
   await v.greet();await new Promise(r=>setTimeout(r,25));
   assert.equal(events.filter(e=>e.type==='transcript').length,1,'No reminder over ongoing playback');
   v.markPlayed(v.mark);await new Promise(r=>setTimeout(r,25));
@@ -316,9 +317,10 @@ test('persona never answers a caller farewell with its own farewell',async()=>{
   }
 });
 
-test('silence fallback leaves a voicemail when no caller turn is ever transcribed',async()=>{
+test('silence fallback leaves a voicemail when far audio arrived but no caller turn was transcribed',async()=>{
   let fallbacks=0;const events=[];
   const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onSilenceFallback:async()=>fallbacks++,silenceFallbackMs:20,tts:async()=>spoken});
+  v.maxFarEnergy=600; // greeting/hiss energy arrived, just never transcribed: suspected mailbox, not silent-answer
   await v.greet();v.markPlayed(v.mark); // the AI spoke its live greeting, as in the Dec 6 call; the far side never did
   await new Promise(r=>setTimeout(r,60));
   assert.equal(v.callerTurns,0);
@@ -327,6 +329,27 @@ test('silence fallback leaves a voicemail when no caller turn is ever transcribe
   assert.ok(events.some(e=>e.type==='status'&&/voicemail box/.test(e.status)));
   await new Promise(r=>setTimeout(r,40));
   assert.equal(fallbacks,1,'Fallback fires at most once per call');
+  v.close();
+});
+test('silent answer: 15s counter speaks one follow-up, not a suspected mailbox (Dec 14, 2026)',async()=>{
+  let fallbacks=0,silent=0;const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onSilenceFallback:async()=>fallbacks++,onSilentAnswer:async(stats)=>{silent++;assert.equal(stats.silentAnswer,true);assert.ok(stats.maxFarEnergy<250);},silenceFallbackMs:20,tts:async()=>spoken});
+  await v.greet();v.markPlayed(v.mark);
+  for(let i=0;i<50;i++)v.receive(silence); // digital silence from the far side
+  assert.equal(v.isSilentAnswer(),true);
+  await new Promise(r=>setTimeout(r,60));
+  assert.equal(silent,1);assert.equal(fallbacks,0);
+  assert.ok(events.some(e=>e.type==='status'&&/Silent answer/.test(e.status)));
+  await new Promise(r=>setTimeout(r,40));
+  assert.equal(silent,1,'silent follow-up fires at most once per call');
+  v.close();
+});
+test('silent answer classification survives early hangup stats (Harold 10s shape)',async()=>{
+  const v=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},silenceFallbackMs:60000,tts:async()=>spoken});
+  await v.greet();v.markPlayed(v.mark);
+  for(let i=0;i<50;i++)v.receive(silence);
+  const stats=v.audioStats();
+  assert.equal(stats.silentAnswer,true);assert.equal(stats.callerTurns,0);assert.equal(stats.assistantSpoke,true);
   v.close();
 });
 test('silence fallback never fires once a caller turn is transcribed',async()=>{

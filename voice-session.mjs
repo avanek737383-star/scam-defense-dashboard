@@ -1,14 +1,14 @@
 import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText } from './audio.mjs';
 
 export class VoiceSession {
-  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=12000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
-    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
+  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
+    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
     this.detector=new EndpointDetector({silenceMs});this.baseSilenceMs=silenceMs;
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
     this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
-    this.everVoiced=false;this.firstVoiceAt=0;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
+    this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.armSilenceFallback();
   }
   emit(type,data={}) { if(type==='transcript'&&data.role==='caller')this.callerTurns++; this.broadcast({type,...data}); }
@@ -30,6 +30,7 @@ export class VoiceSession {
       this.silenceTimer=null;
       if(this.closed||this.mode!=='ai'||this.finishing||this.playing||this.busy||this.silenceTimedOut)return;
       if(this.detector.talking&&Date.now()-this.lastVoicedAt<2000){this.resumeCallerSilence();return;}
+      if(this.isSilentAnswer()&&!this.silenceFallbackFired){this.callerSilenceMs=Math.max(0,this.silenceHangupMs-1200);this.resumeCallerSilence();return;}
       this.silenceTimedOut=true;
       void Promise.resolve().then(()=>this.onSilenceTimeout()).catch(this.onError);
     },remaining);
@@ -42,6 +43,7 @@ export class VoiceSession {
     this.idleTimer=setTimeout(()=>{
       if(this.closed||this.mode!=='ai'||this.finishing)return;
       if(this.busy||this.playing||this.detector.talking){this.armIdle();return;}
+      if(this.isSilentAnswer())return; // 15s silent-answer counter owns the one follow-up (Dec 14, 2026)
       this.followups++;
       void this.greet("Hello? Are you still there?",{followup:true});
     },this.idleMs);
@@ -68,9 +70,25 @@ export class VoiceSession {
       return;
     }
     this.silenceFallbackFired=true;
+    if(this.isSilentAnswer()){
+      // Answered into digital silence (Margaret/Harold, Dec 14, 2026): no
+      // greeting, beep, hiss, or speech ever arrived. That is not evidence
+      // of a mailbox. Speak one follow-up callback message, then classify
+      // silent-answer with delivery unconfirmed.
+      this.silentAnswerFired=true;
+      this.emit('status',{status:'Silent answer: no far-side audio for 15s; speaking one follow-up message'});
+      void Promise.resolve().then(()=>this.onSilentAnswer(this.audioStats())).catch(this.onError);
+      return;
+    }
     this.setMode('paused');
     this.emit('status',{status:'No caller speech heard; treating the line as a voicemail box and leaving the message'});
     void Promise.resolve().then(()=>this.onSilenceFallback()).catch(this.onError);
+  }
+  audioStats(){
+    return {maxFarEnergy:Math.round(this.maxFarEnergy),farVoicedMs:Math.round(this.farVoicedMs),everVoiced:this.everVoiced,callerTurns:this.callerTurns,conversed:this.conversed,assistantSpoke:this.history.some(m=>m.role==='assistant'),connectedMs:Date.now()-this.connectedAt,silentAnswer:this.isSilentAnswer()};
+  }
+  isSilentAnswer(){
+    return !this.conversed&&this.callerTurns===0&&!this.everVoiced&&!this.beepLatched&&this.maxFarEnergy<250&&this.history.some(m=>m.role==='assistant');
   }
   startGreeting(text=GREETING,delayMs=3500) {
     clearTimeout(this.greetingTimer);
@@ -200,6 +218,7 @@ export class VoiceSession {
     const energy=Math.sqrt(sum/Math.max(1,pcm.length));
     const beepTone=detectBeep(bytes),telephonyTone=detectTelephonyTone(bytes),tone=beepTone||telephonyTone;
     const voiced=energy>=this.detector.threshold&&!tone;
+    if(!tone){this.maxFarEnergy=Math.max(this.maxFarEnergy,energy);if(voiced)this.farVoicedMs+=bytes.length/8;}
     if(voiced){
       this.lastVoicedAt=Date.now();
       if(!this.everVoiced){this.everVoiced=true;this.firstVoiceAt=Date.now();}
