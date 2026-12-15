@@ -12,7 +12,7 @@ export class VoiceSession {
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
     this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
-    this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
+    this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.lastFarAudioAt=0;this.playFinal=false;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.armSilenceFallback();
   }
   emit(type,data={}) { if(type==='transcript'&&data.role==='caller')this.callerTurns++; this.broadcast({type,...data}); }
@@ -89,7 +89,7 @@ export class VoiceSession {
     void Promise.resolve().then(()=>this.onSilenceFallback()).catch(this.onError);
   }
   audioStats(){
-    return {maxFarEnergy:Math.round(this.maxFarEnergy),farVoicedMs:Math.round(this.farVoicedMs),everVoiced:this.everVoiced,callerTurns:this.callerTurns,conversed:this.conversed,assistantSpoke:this.history.some(m=>m.role==='assistant'),connectedMs:Date.now()-this.connectedAt,silentAnswer:this.isSilentAnswer()};
+    return {maxFarEnergy:Math.round(this.maxFarEnergy),farVoicedMs:Math.round(this.farVoicedMs),everVoiced:this.everVoiced,callerTurns:this.callerTurns,conversed:this.conversed,assistantSpoke:this.history.some(m=>m.role==='assistant'),connectedMs:Date.now()-this.connectedAt,silentAnswer:this.isSilentAnswer(),beepLatched:this.beepLatched,beepHeardMs:Math.round(this.beepHeardMs),telephonyToneMs:Math.round(this.telephonyToneMs),lastFarAudioAgeMs:this.lastFarAudioAt?Date.now()-this.lastFarAudioAt:null};
   }
   isSilentAnswer(){
     return !this.conversed&&this.callerTurns===0&&!this.everVoiced&&!this.beepLatched&&this.maxFarEnergy<250&&this.history.some(m=>m.role==='assistant');
@@ -151,9 +151,33 @@ export class VoiceSession {
     catch(e) { if(e.name!=='AbortError')this.onError(e); }
     finally { this.greetingPreparing=false;this.busy=false;this.maybeFireBeepVoicemail();if(this.controller===controller)this.controller=null;if(this.pendingQueue.length||this.pending)void this.drain();else if(!this.playing)this.resumeCallerSilence(); }
   }
-  async speakDirect(text) {
+  // Forced callback / voicemail message (Andrew, Dec 15, 2026): pressing
+  // Speak callback info used to talk immediately, even 1.6s after answer
+  // while a greeting/beep/goodbye was still playing, and far-side audio
+  // could then barge in and cut the message. Wait for a genuine quiet
+  // gap first (and for the listen-first window if nothing has been heard
+  // yet, so a greeting that has not started cannot be stepped on). If the
+  // far side never goes quiet, do not speak over it at all.
+  async waitForFarQuiet({quietMs=900,maxWaitMs=15000,minConnectedMs=ANSWER_WAIT_MS}={}) {
+    const deadline=Date.now()+maxWaitMs;let announced=false;
+    while(!this.closed){
+      const now=Date.now();
+      const last=Math.max(this.lastFarAudioAt||0,this.lastBeepAt||0,this.lastToneAt||0,this.lastVoicedAt||0);
+      const quietFor=last?now-last:now-this.connectedAt;
+      if(!this.detector.talking&&quietFor>=quietMs&&now-this.connectedAt>=minConnectedMs)return true;
+      if(now>=deadline)return false;
+      if(!announced){announced=true;this.emit('status',{status:'Waiting for the far side to finish before speaking the callback message…'});}
+      await new Promise(r=>setTimeout(r,100));
+    }
+    return false;
+  }
+  async speakDirect(text,options={}) {
     clearTimeout(this.greetingTimer);
     this.cancelIdle();
+    if(!(await this.waitForFarQuiet(options))){
+      if(!this.closed)this.emit('status',{status:'Far side never went quiet; callback message not spoken over it'});
+      return false;
+    }
     this.interrupt();
     this.mode='ai';
     this.pending=null;
@@ -163,9 +187,18 @@ export class VoiceSession {
     this.busy=true;
     this.pauseCallerSilence();
     try {
-      await this.speak(text,this.epoch,controller.signal,{allowPaused:true,remember:true,final:true});
+      // Synthesize first, then re-check quiet: a greeting or beep that
+      // started during TTS must not be talked over either.
+      const preparedAudio=await this.tts(text,{signal:controller.signal,voice:this.profile?.voice,rate:this.profile?.rate||148});
+      if(!(await this.waitForFarQuiet({...options,minConnectedMs:0}))){
+        if(!this.closed)this.emit('status',{status:'Far side started again; callback message not spoken over it'});
+        return false;
+      }
+      await this.speak(text,this.epoch,controller.signal,{allowPaused:true,remember:true,final:true,preparedAudio});
+      return true;
     } catch(e) {
       if(e.name!=='AbortError')this.onError(e);
+      return false;
     } finally {
       this.busy=false;this.maybeFireBeepVoicemail();
       if(this.controller===controller)this.controller=null;
@@ -204,6 +237,7 @@ export class VoiceSession {
   receive(bytes) {
     if(this.closed)return;
     this.emit('audio',{track:'caller',payload:bytes.toString('base64')});
+    {const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;if(Math.sqrt(sum/Math.max(1,pcm.length))>=650)this.lastFarAudioAt=Date.now();}
     if(this.voicemailCapture&&!this.finishing){
       if(detectBeep(bytes)){
         this.beepHeardMs+=bytes.length/8;this.lastBeepAt=Date.now();
@@ -265,6 +299,9 @@ export class VoiceSession {
     // Playback protection takes precedence even while a thinking cue is playing.
     // Do not feed quiet echo into recognition as if it were a new caller turn.
     if(this.playing){
+      // A final callback/voicemail message is never barged into by far-side
+      // audio (greeting tail, goodbye, tones): let it finish (Dec 15, 2026).
+      if(this.playFinal)return;
       const elapsed=Date.now()-this.playStartTime;
       const isVoiceEnergy=energy>=1350;
       // The greeting yields almost immediately: never talk over the person
@@ -446,7 +483,7 @@ export class VoiceSession {
     const durationMs=Math.round(audio.length/8);
     this.emit('transcript',{role:'ai',text,interim,durationMs,...(kind?{kind}:{})});
     this.emit('transcript_start',{role:'ai',text,interim,durationMs});
-    this.playing=true;this.finishing=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
+    this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
     this.emit('status',{status:interim?'Thinking':'Speaking'});
     // A mark confirms carrier playback; it does not prove that a person heard it.
     this.mark=`speech-${epoch}-${++this.serial}`;
@@ -470,7 +507,7 @@ export class VoiceSession {
   }
   markPlayed(name) {
     if(!this.mark||name!==this.mark||this.closed)return;
-    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;if(this.conversed)this.detector.reset();
+    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.playFinal=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;if(this.conversed)this.detector.reset();
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){

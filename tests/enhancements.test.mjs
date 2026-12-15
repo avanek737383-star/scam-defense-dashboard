@@ -116,10 +116,29 @@ test('speakDirect triggers speech with final: true so markPlayed completes the c
   session.speak = async (text, epoch, signal, options) => {
     spokenOptions = options;
   };
-  await session.speakDirect("Hello, this is Arthur.");
+  await session.speakDirect("Hello, this is Arthur.",{quietMs:0,minConnectedMs:0});
   assert.ok(spokenOptions);
   assert.equal(spokenOptions.final, true);
   assert.equal(spokenOptions.allowPaused, true);
+  session.close();
+});
+
+
+test('speakDirect waits for far-side quiet and final playback cannot be barged into', async () => {
+  const { VoiceSession } = await import('../voice-session.mjs');
+  const { encodeMuLaw } = await import('../audio.mjs');
+  let spokenAt=0;
+  const session = new VoiceSession({send:()=>{},broadcast:()=>{},tts:async()=>Buffer.alloc(160,255)});
+  session.speak=async()=>{spokenAt=Date.now();};
+  session.lastFarAudioAt=Date.now();
+  const started=Date.now();
+  assert.equal(await session.speakDirect('Callback message.',{quietMs:350,minConnectedMs:0,maxWaitMs:3000}),true);
+  assert.ok(spokenAt-started>=300,'must not speak over recent far-side audio');
+  // Far-side loud audio during a final message must not interrupt it.
+  session.playing=true;session.playFinal=true;session.playKind='answer';session.playStartTime=Date.now()-5000;
+  const loud=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*9000));
+  for(let i=0;i<30;i++)session.receive(loud);
+  assert.equal(session.playing,true);
   session.close();
 });
 
