@@ -13,9 +13,13 @@ export class VoiceSession {
     this.lastThinkingCue='';this.beepHeardMs=0;this.beepLatched=false;this.lastBeepAt=0;this.beepVoicemailFired=false;this.conversed=false;this.openingText='';this.callerSilenceMs=0;this.silenceTickAt=0;this.silenceTimer=null;this.silenceTimedOut=false;
     this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
     this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.lastFarAudioAt=0;this.playFinal=false;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
+    this.overlapHeldMs=0;this.overlapHeldEpisodes=0;this.playOverlapNoted=false;this.busyOverlapNoted=false;
     this.armSilenceFallback();
   }
   emit(type,data={}) { if(type==='transcript'&&data.role==='caller')this.callerTurns++; this.broadcast({type,...data}); }
+  // A substantive caller turn has been classified (voicemail/IVR/hold turns
+  // return before a user row is pushed), so a live person is on the line.
+  hasLiveTurn(){return this.conversed||this.history.some(m=>m.role==='user');}
   cancelIdle() { clearTimeout(this.idleTimer); }
   pauseCallerSilence() {
     clearTimeout(this.silenceTimer);this.silenceTimer=null;
@@ -89,7 +93,7 @@ export class VoiceSession {
     void Promise.resolve().then(()=>this.onSilenceFallback()).catch(this.onError);
   }
   audioStats(){
-    return {maxFarEnergy:Math.round(this.maxFarEnergy),farVoicedMs:Math.round(this.farVoicedMs),everVoiced:this.everVoiced,callerTurns:this.callerTurns,conversed:this.conversed,assistantSpoke:this.history.some(m=>m.role==='assistant'),connectedMs:Date.now()-this.connectedAt,silentAnswer:this.isSilentAnswer(),beepLatched:this.beepLatched,beepHeardMs:Math.round(this.beepHeardMs),telephonyToneMs:Math.round(this.telephonyToneMs),lastFarAudioAgeMs:this.lastFarAudioAt?Date.now()-this.lastFarAudioAt:null};
+    return {maxFarEnergy:Math.round(this.maxFarEnergy),farVoicedMs:Math.round(this.farVoicedMs),everVoiced:this.everVoiced,callerTurns:this.callerTurns,conversed:this.conversed,assistantSpoke:this.history.some(m=>m.role==='assistant'),connectedMs:Date.now()-this.connectedAt,silentAnswer:this.isSilentAnswer(),beepLatched:this.beepLatched,beepHeardMs:Math.round(this.beepHeardMs),telephonyToneMs:Math.round(this.telephonyToneMs),overlapHeldMs:Math.round(this.overlapHeldMs),overlapHeldEpisodes:this.overlapHeldEpisodes,lastFarAudioAgeMs:this.lastFarAudioAt?Date.now()-this.lastFarAudioAt:null};
   }
   isSilentAnswer(){
     return !this.conversed&&this.callerTurns===0&&!this.everVoiced&&!this.beepLatched&&this.maxFarEnergy<250&&this.history.some(m=>m.role==='assistant');
@@ -115,7 +119,7 @@ export class VoiceSession {
   interrupt() {
     const wasPlaying=this.playing,playDur=Date.now()-(this.playStartTime||0);
     this.cancelIdle();this.pauseCallerSilence();this.epoch++;this.controller?.abort();this.mark=null;clearTimeout(this.playbackTimer);
-    this.send({event:'clear'});this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.frames=0;
+    this.send({event:'clear'});this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.playOverlapNoted=false;this.frames=0;
     if(wasPlaying&&playDur<2000&&this.history.at(-1)?.role==='assistant')this.history.pop();
     this.emit('clear');if(!this.closed)this.emit('status',{status:'Listening'});
   }
@@ -304,9 +308,26 @@ export class VoiceSession {
       if(this.playFinal)return;
       const elapsed=Date.now()-this.playStartTime;
       const isVoiceEnergy=energy>=1350;
-      // The greeting yields almost immediately: never talk over the person
-      // who answered. Thinking cues stay responsive. A real answer holds
-      // the floor: cutting one off takes loud, sustained speech.
+      // Barge-in rudeness (Andrew, Dec 15, 2026): an impatient live caller
+      // talked over the persona, the persona yielded, then sat through
+      // endpointing + recognition + generation all over again while the
+      // caller gave up. Once a live turn exists, a thinking cue or a real
+      // answer holds the floor to the end of the sentence, like a hard-of-
+      // hearing older person who does not get talked over. The greeting
+      // still yields almost immediately: never talk over the person (or
+      // mailbox) that just answered, before a live turn is established.
+      // Operator takeover/hangup/speak-callback still interrupt explicitly.
+      if(this.hasLiveTurn()&&this.playKind!=='greeting'){
+        if(voiced&&isVoiceEnergy){
+          this.overlapHeldMs+=bytes.length/8;
+          this.playBargeFrames+=bytes.length/160;
+          if(this.playBargeFrames>=10&&!this.playOverlapNoted){
+            this.playOverlapNoted=true;this.overlapHeldEpisodes++;
+            this.emit('status',{status:`Talk-over detected — ${this.profile?.name||'the persona'} is finishing anyway`});
+          }
+        }else this.playBargeFrames=Math.max(0,this.playBargeFrames-1);
+        return;
+      }
       const graceMs=this.playKind==='greeting'?200:650;
       const framesNeeded=this.playKind==='greeting'?5:(this.playInterim?12:22);
       this.playBargeFrames=elapsed>graceMs&&voiced&&isVoiceEnergy?this.playBargeFrames+bytes.length/160:Math.max(0,this.playBargeFrames-1);
@@ -314,8 +335,20 @@ export class VoiceSession {
       this.interrupt();if(this.conversed)this.detector.reset();
     }else if(this.busy){
       this.frames=voiced&&energy>=1350?this.frames+bytes.length/160:Math.max(0,this.frames-1);
-      if((this.greetingPreparing&&voiced)||(this.frames>=6&&!(this.transcribing&&!this.conversed)))this.interrupt();
-    }else this.frames=0;
+      if(this.hasLiveTurn()&&!this.greetingPreparing){
+        // Talking while the persona is thinking no longer aborts the reply
+        // being generated (that abort was the slow recalculation). Fall
+        // through to the endpoint detector below so the interjection is
+        // buffered and answered as the next turn, after this reply lands.
+        if(voiced&&energy>=1350){
+          this.overlapHeldMs+=bytes.length/8;
+          if(this.frames>=10&&!this.busyOverlapNoted){
+            this.busyOverlapNoted=true;this.overlapHeldEpisodes++;
+            this.emit('status',{status:`Talk-over while thinking — ${this.profile?.name||'the persona'} is keeping the reply instead of starting over`});
+          }
+        }
+      }else if((this.greetingPreparing&&voiced)||(this.frames>=6&&!(this.transcribing&&!this.conversed)))this.interrupt();
+    }else{this.frames=0;this.busyOverlapNoted=false;}
     if(tone)return;
     const {utterance}=this.detector.feed(bytes);
     if(utterance){this.pendingQueue.push(utterance);void this.drain();}
@@ -330,7 +363,7 @@ export class VoiceSession {
   }
   async drain() {
     if(this.busy||this.playing||(!this.pendingQueue.length&&!this.pending)||this.closed||(this.mode!=='ai'&&!this.voicemailCapture)||this.finishing)return;
-    this.cancelIdle();this.pauseCallerSilence();this.busy=true;
+    this.cancelIdle();this.pauseCallerSilence();this.busy=true;this.busyOverlapNoted=false;
     if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
     const input=this.pendingQueue.shift();const epoch=this.epoch,controller=new AbortController();this.controller=controller;
     let cueTimer,cuePromise;
@@ -483,7 +516,7 @@ export class VoiceSession {
     const durationMs=Math.round(audio.length/8);
     this.emit('transcript',{role:'ai',text,interim,durationMs,...(kind?{kind}:{})});
     this.emit('transcript_start',{role:'ai',text,interim,durationMs});
-    this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
+    this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playOverlapNoted=false;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
     this.emit('status',{status:interim?'Thinking':'Speaking'});
     // A mark confirms carrier playback; it does not prove that a person heard it.
     this.mark=`speech-${epoch}-${++this.serial}`;
@@ -507,7 +540,10 @@ export class VoiceSession {
   }
   markPlayed(name) {
     if(!this.mark||name!==this.mark||this.closed)return;
-    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.playFinal=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;if(this.conversed)this.detector.reset();
+    this.mark=null;clearTimeout(this.playbackTimer);this.playing=false;this.playFinal=false;this.maybeFireBeepVoicemail();this.playStartTime=0;this.playBargeFrames=0;this.playOverlapNoted=false;
+    // Clear echo residue, but never wipe an interjection buffered while the
+    // persona was thinking: it endpoints next and is answered as a turn.
+    if(this.conversed&&!this.detector.talking)this.detector.reset();
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){

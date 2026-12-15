@@ -3,7 +3,7 @@ import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETIN
 const tick=()=>new Promise(r=>setImmediate(r));const spoken=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*7000));const silence=Buffer.alloc(160,255);
 test('mu-law conversion retains speech amplitude and signed polarity',()=>{const p=Int16Array.from([-30000,-8000,-1000,0,1000,8000,30000]);const decoded=decodeMuLaw(encodeMuLaw(p));for(let i=0;i<p.length;i++)assert.ok(Math.abs(decoded[i]-p[i])<Math.max(15,Math.abs(p[i])*.06));assert.equal(wav(p).readUInt32LE(40),14);});
 test('endpointing requires real speech followed by silence',()=>{const d=new EndpointDetector();for(let i=0;i<80;i++)assert.ok(!d.feed(silence).utterance);for(let i=0;i<20;i++)assert.ok(!d.feed(spoken).utterance);let result;for(let i=0;i<35;i++)result=d.feed(silence);assert.ok(result.utterance.length>3000);});
-test('interrupt cancels in-flight generation and prevents stale speech',async()=>{let resolve;const sent=[],errors=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:e=>errors.push(e),stt:async()=> 'Can you hear me?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();for(let i=0;i<8;i++)v.receive(spoken);resolve('A stale response');await tick();assert.ok(sent.some(e=>e.event==='clear'));assert.ok(!sent.some(e=>e.event==='media'));assert.equal(errors.length,0);v.close();});
+test('talking over thinking does not cancel in-flight generation (barge-in rudeness)',async()=>{let resolve;const sent=[],errors=[],events=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:e=>errors.push(e),stt:async()=> 'Can you hear me?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();for(let i=0;i<20;i++)v.receive(spoken);assert.ok(!sent.some(e=>e.event==='clear'),'impatient overlap must not abort the reply being generated');resolve('Yes, I can hear you. Now, as I was saying.');await new Promise(r=>setTimeout(r,30));assert.ok(sent.some(e=>e.event==='media'),'the kept reply is spoken instead of recalculated');assert.ok(events.some(e=>e.type==='transcript'&&e.role==='ai'&&/as I was saying/.test(e.text)));assert.ok(v.audioStats().overlapHeldMs>0);assert.equal(v.audioStats().overlapHeldEpisodes,1);assert.equal(errors.length,0);v.close();});
 test('human takeover clears AI playback, sends operator audio, and blocks AI replies',async()=>{const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});await v.greet();assert.ok(v.playing);v.setMode('human');assert.equal(v.playing,false);v.operatorAudio(spoken);const n=sent.length;for(let i=0;i<50;i++)v.receive(spoken);for(let i=0;i<40;i++)v.receive(silence);await tick();assert.equal(sent.length,n);assert.equal(sent.at(-1).event,'media');v.close();});
 test('playback stays active until matching mark acknowledgment',async()=>{const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});await v.greet();v.markPlayed('wrong');assert.ok(v.playing);v.markPlayed(sent.at(-1).mark.name);assert.equal(v.playing,false);v.close();});
 
@@ -13,14 +13,14 @@ test('Apple refusal uses scripted clarification without another model request',a
 test('unavailable Apple service clarifies rather than claiming to open a page',async()=>{const answer=await reply([{role:'user',content:'Open your bank page.'}],{request:async()=>{throw new Error('Connection failed');}});assert.match(answer,/only able to talk/);});
 test('caller interruption cancels a reply without scripted speech',async()=>{const controller=new AbortController();controller.abort();await assert.rejects(reply([{role:'user',content:'Hello'}],{signal:controller.signal,request:async()=>{throw controller.signal.reason;}}),{name:'AbortError'});});
 
-test('background sound does not cancel a pending reply, but sustained speech does',async()=>{let resolve;const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},stt:async()=> 'How is it going?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();const noise=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*1500));for(let i=0;i<10;i++)v.receive(noise);assert.ok(!sent.some(e=>e.event==='clear'));for(let i=0;i<8;i++)v.receive(spoken);assert.ok(sent.some(e=>e.event==='clear'));resolve('Cancelled reply');await tick();assert.ok(!sent.some(e=>e.event==='media'));v.close();});
+test('neither background sound nor sustained impatient speech cancels a pending live reply',async()=>{let resolve;const sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},stt:async()=> 'How is it going?',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await tick();const noise=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*1500));for(let i=0;i<10;i++)v.receive(noise);assert.ok(!sent.some(e=>e.event==='clear'));for(let i=0;i<30;i++)v.receive(spoken);assert.ok(!sent.some(e=>e.event==='clear'),'sustained talk-over still does not force a recalculation');resolve('I am still here. Now listen.');await new Promise(r=>setTimeout(r,30));assert.ok(sent.some(e=>e.event==='media'));v.close();});
 
 test('unsolicited role descriptions are replaced; direct AI questions are answered honestly',async()=>{const request=async()=>({ok:true,json:async()=>({choices:[{message:{content:"I'm a virtual character. Is this a joke?"}}]})});const answer=await reply([{role:'user',content:'Tell me what you think about this.'}],{request});assert.match(answer,/explain/);assert.doesNotMatch(answer,/virtual/);const identity=await reply([{role:'user',content:'Are you an AI?'}],{request:async()=>{throw new Error('Must not need generation');}});assert.match(identity,/AI voice assistant/);});
 
 test('voicemail prompts end the turn without generating a message',async()=>{let ended=0;const v=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},onVoicemail:async()=>ended++,stt:async()=> 'Please leave a message after the tone.',llm:async()=>{throw new Error('Must not converse with voicemail');},tts:async()=>{throw new Error('Must not leave a message');}});v.pending=spoken;await v.drain();assert.equal(ended,1);assert.equal(v.mode,'paused');assert.equal(v.history.length,0);v.close();});
 
 test('computer presence and symptoms get specific replies rather than a clarification loop',async()=>{const request=async()=>{throw new Error('These common turns should not need generation');};const presence=await reply([{role:'user',content:'Could you be in front of your computer?'}],{request});assert.match(presence,/looking for/);const problem=await reply([{role:'user',content:'Is there something wrong with your computer?'}],{request});assert.match(problem,/makes you think/);const virus=await reply([{role:'user',content:'Your computer has a virus.'}],{request});assert.match(virus,/find that out/);});
-test('thinking cue is brief, excluded from history, and cancelled by caller interruption',async()=>{let resolve;const events=[],sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},thinkDelayMs:1,stt:async()=> 'A longer conversational question',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await new Promise(r=>setTimeout(r,20));assert.equal(events.filter(e=>e.type==='transcript'&&e.interim).length,1);assert.ok(!v.history.some(m=>m.content==='Hmm.'));v.playStartTime=Date.now()-1000;for(let i=0;i<14;i++)v.receive(spoken);resolve('Stale answer');await tick();assert.ok(sent.some(e=>e.event==='clear'));assert.ok(!events.some(e=>e.type==='transcript'&&e.text==='Stale answer'));v.close();});
+test('thinking cue is brief, excluded from history, and holds the floor against talk-over',async()=>{let resolve;const events=[],sent=[];const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},thinkDelayMs:1,stt:async()=> 'A longer conversational question',llm:()=>new Promise(r=>resolve=r),tts:async()=>spoken});v.pending=spoken;void v.drain();await new Promise(r=>setTimeout(r,20));assert.equal(events.filter(e=>e.type==='transcript'&&e.interim).length,1);assert.ok(!v.history.some(m=>m.content==='Hmm.'));v.playStartTime=Date.now()-1000;for(let i=0;i<30;i++)v.receive(spoken);assert.ok(!sent.some(e=>e.event==='clear'),'cue playback is not barged into once a live turn exists');resolve('Here is my answer anyway.');await new Promise(r=>setTimeout(r,180));assert.ok(events.some(e=>e.type==='transcript'&&e.text==='Here is my answer anyway.'),'answer follows the cue without starting over');v.close();});
 
 test('detectIvrMenu identifies digits from spoken prompts including full mailbox',()=>{
   assert.equal(detectIvrMenu('mailbox is full. press 5'),'5');
@@ -30,7 +30,7 @@ test('detectIvrMenu identifies digits from spoken prompts including full mailbox
   assert.equal(detectIvrMenu('leave a message after the tone'),null);
 });
 
-test('AI playback is protected against echo and early transients, but allows real barge-in',async()=>{
+test('greeting playback is protected against echo and early transients, but still yields to the answerer',async()=>{
   const sent=[];
   const v=new VoiceSession({send:e=>sent.push(e),broadcast:()=>{},onError:()=>{},tts:async()=>spoken});
   await v.greet();
@@ -45,6 +45,50 @@ test('AI playback is protected against echo and early transients, but allows rea
   for(let i=0;i<14;i++)v.receive(spoken);
   assert.ok(!v.playing);
   assert.ok(sent.some(e=>e.event==='clear'));
+  v.close();
+});
+
+test('a live answer holds the floor to the end of the sentence; operator interrupt still works',async()=>{
+  const sent=[],events=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},profile:{name:'Frank'},tts:async()=>spoken});
+  v.history.push({role:'user',content:'Hello, are you there?'});v.conversed=true;
+  await v.speak('Now, as I was saying, I got this notice and I do not understand it.');
+  assert.ok(v.playing);
+  v.playStartTime=Date.now()-5000;
+  for(let i=0;i<100;i++)v.receive(spoken);
+  assert.ok(v.playing,'loud sustained talk-over does not cut a live answer off');
+  assert.ok(!sent.some(e=>e.event==='clear'));
+  assert.equal(events.filter(e=>e.type==='status'&&/Talk-over detected/.test(e.status)).length,1,'held overlap is announced once, not per frame');
+  assert.equal(v.audioStats().overlapHeldEpisodes,1);
+  assert.ok(v.audioStats().overlapHeldMs>=1000);
+  v.markPlayed(sent.at(-1).mark.name);
+  assert.equal(v.playing,false);
+  await v.speak('And another thing.');
+  v.interrupt();
+  assert.equal(v.playing,false,'explicit operator interrupt still stops playback');
+  assert.ok(sent.some(e=>e.event==='clear'));
+  v.close();
+});
+
+test('an interjection while thinking is buffered and answered after the kept reply',async()=>{
+  let resolveFirst,sttCalls=0,llmCalls=0;const sent=[],events=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},
+    stt:async()=> (++sttCalls===1?'Why did you call me?':'Wait, listen to me first.'),
+    llm:()=> (++llmCalls===1?new Promise(r=>resolveFirst=r):Promise.resolve('All right, I am listening now.')),
+    tts:async()=>spoken});
+  v.pending=spoken;void v.drain();await tick();
+  for(let i=0;i<25;i++)v.receive(spoken);
+  for(let i=0;i<70;i++)v.receive(silence);
+  assert.ok(!sent.some(e=>e.event==='clear'),'interjection does not abort generation');
+  assert.equal(v.pendingQueue.length,1,'interjection endpoints into the queue instead of being discarded');
+  resolveFirst('I called about the notice I received.');
+  await new Promise(r=>setTimeout(r,30));
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='ai'&&/notice I received/.test(e.text)),'original reply lands first');
+  assert.ok(v.playing);
+  v.markPlayed(sent.filter(e=>e.event==='mark').at(-1).mark.name);
+  await new Promise(r=>setTimeout(r,30));
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='caller'&&/listen to me first/.test(e.text)),'buffered interjection is transcribed next');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='ai'&&/listening now/.test(e.text)),'buffered interjection gets its own reply');
   v.close();
 });
 
