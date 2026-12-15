@@ -19,7 +19,8 @@ import {
   isIvrMenuText,
   isCallScreeningPrompt,
   VoicemailGate,
-  isDisconnectedNumberText
+  isDisconnectedNumberText,
+  isFullMailboxText
 } from '../audio.mjs';
 import { createCallProfile } from '../call-profile.mjs';
 import { VoiceSession } from '../voice-session.mjs';
@@ -277,6 +278,21 @@ test('disconnected announcement detection for auto-bin (Dec 14, 2026)',()=>{
   assert.equal(isDisconnectedNumberText('The person you are trying to reach is not available. Please leave a message.'),false);
   assert.equal(isDisconnectedNumberText('Hello, this is the claims department. How can I help you?'),false);
   assert.equal(isDisconnectedNumberText(''),false);
+});
+
+test('full-mailbox variants and named purge banner (Dec 15, 2026)', async () => {
+  // Andrew heard "voicemail box is full" and the case was purged, but
+  // the carousel advanced to a near-identically labeled neighbor and
+  // the generic banner left him unsure which case had been deleted.
+  assert.equal(isFullMailboxText('Sorry, the voicemail box is full.'), true);
+  assert.equal(isFullMailboxText('The voicemail is full.'), true);
+  assert.equal(isFullMailboxText('Voice mailbox is full and cannot accept messages.'), true);
+  assert.equal(isFullMailboxText('Please leave a message after the tone.'), false);
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const app = await readFile(resolve(rootDir, 'public/app.js'), 'utf8');
+  assert.ok(app.includes('purgedLabel'), 'Ended banner must name the purged case');
+  assert.ok(app.includes('carousel now shows the next case'), 'Banner must say the carousel advanced');
+  assert.equal(app.includes('TARGET MAILBOX FILLED'), false, 'Generic banner must be gone');
 });
 
 test('desktop carousel momentum debounce and +50% test/call volume (Dec 14, 2026)', async () => {

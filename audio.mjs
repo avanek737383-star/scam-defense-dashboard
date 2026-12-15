@@ -85,12 +85,13 @@ export function isVoicemailGreeting(text){
 }
 // Mailbox-full announcements (Andrew, Dec 12, 2026): carriers phrase this
 // several ways and Whisper splits it across greeting segments, so match the
-// variants, not just the exact "mailbox is full".
+// variants, not just the exact "mailbox is full" -- including
+// "voicemail is full" with no "box" (Andrew, Dec 15, 2026).
 export function isFullMailboxText(text){
   const t=String(text||'').replace(/\s+/g,' ');
-  return /\b(?:voice\s*)?mail\s*box\b[^.]{0,48}\bfull\b/i.test(t)
-    || /\bfull\b[^.]{0,24}\b(?:voice\s*)?mail\s*box\b/i.test(t)
-    || /\b(?:voice\s*)?mail\s*box\b[^.]{0,48}\b(?:cannot|can not|can't|unable to|not)\b[^.]{0,24}\baccept\b/i.test(t)
+  return /\b(?:voice\s*mail(?:\s*box)?|mail\s*box)\b[^.]{0,48}\bfull\b/i.test(t)
+    || /\bfull\b[^.]{0,24}\b(?:voice\s*mail(?:\s*box)?|mail\s*box)\b/i.test(t)
+    || /\b(?:voice\s*mail(?:\s*box)?|mail\s*box)\b[^.]{0,48}\b(?:cannot|can not|can't|unable to|not)\b[^.]{0,24}\baccept\b/i.test(t)
     || /\bnot accepting (?:any )?(?:more )?messages\b/i.test(t)
     || /\bcannot accept any more messages\b/i.test(t);
 }

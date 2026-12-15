@@ -997,8 +997,13 @@ function connect(){
       if(isMailboxFull){
         if(repeatQueue.timer){clearTimeout(repeatQueue.timer);repeatQueue.timer=null;}
         repeatQueue.remaining=0;
-        message('🎯 TARGET MAILBOX FILLED! Voicemail is completely full — auto-calling stopped.');
-        {const cs=$('#call-status');if(cs)cs.textContent='🎯 Target mailbox filled — case deleted, queue stopped.';}
+        // Name the deleted case (Andrew, Dec 15, 2026): the carousel
+        // advances to the next case, which can carry a near-identical
+        // label, so a generic banner left him unsure whether the case
+        // on screen was the full-mailbox one or its lookalike neighbor.
+        const purgedLabel=d.label||'Target';
+        message(`🎯 ${purgedLabel} mailbox is full — case permanently deleted, auto-calling stopped. The carousel now shows the next case.`);
+        {const cs=$('#call-status');if(cs)cs.textContent=`🎯 ${purgedLabel} mailbox filled — case permanently deleted, queue stopped. Next case shown.`;}
       }else{
         message(text,isDrop||d.status==='busy');
       }
