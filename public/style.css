@@ -66,13 +66,19 @@
 .transcript p.kind-speech{border-left-color:var(--lime);background:rgba(201,242,109,0.10);color:#f0f6e8}
 .transcript p.kind-unclear{border-left-color:var(--amber);background:rgba(245,184,75,0.08);color:#e3d5b8}
 .transcript p.kind-ai{border-left-color:#4a5c54;background:rgba(36,44,40,0.5);color:var(--text)}
-.transcript p.kind-system{border-left-color:var(--amber);background:rgba(245,184,75,0.08);color:#e3d5b8;font-style:italic}
-.transcript p.kind-voicemail-message{border-left:3px dashed var(--amber);background:rgba(245,184,75,0.10)}
+/* System rows are slate-blue, never the voicemail amber (Andrew, Dec 14):
+   a system note interrupting a mailbox prompt must not read as mailbox. */
+.transcript p.kind-system{border-left-color:#7aa2f7;background:rgba(122,162,247,0.12);color:#dbe7ff;font-style:italic}
+/* The persona's left voicemail message is green-tinted like persona speech,
+   dashed edge kept so it still reads as a recording, not a live turn. */
+.transcript p.kind-voicemail-message{border-left:3px dashed var(--lime);background:rgba(201,242,109,0.14);color:#f0f6e8}
 .transcript p.kind-voicemail-overlap{opacity:.75;border-left-style:dotted}
 .transcript-tag{display:inline-block;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;padding:2px 6px;border-radius:4px;margin-right:6px;vertical-align:middle}
 .vm-tag{background:#4a3617;color:var(--amber);border:1px solid #7a5924}
 .speech-tag{background:#1e331c;color:var(--lime);border:1px solid #365e30}
 .unclear-tag{background:#332b1c;color:var(--amber);border:1px solid #66522c}
+.system-tag{background:#1c2a4a;color:#a9c3ff;border:1px solid #3d5a94}
+.overlap-tag{background:#4a3617;color:var(--amber);border:1px solid #7a5924}
 .transcript-speaker{color:var(--lime);margin-right:4px}
 .transcript-body{word-break:break-word}
 
@@ -330,6 +336,10 @@ input:not([type=checkbox]),textarea{padding:14px;min-height:48px}
   .transcript p.kind-speech{color:#2f4d08}
   .transcript p.kind-unclear{color:#6b5e35}
   .transcript p.kind-ai{background:rgba(0,0,0,.05)}
+  .transcript p.kind-system{color:#274b8f;background:rgba(90,130,220,.12)}
+  .transcript p.kind-voicemail-message{color:#2f4d08;background:rgba(140,190,70,.16)}
+  .system-tag{background:#dde8fd;color:#274b8f;border-color:#a9c3ea}
+  .overlap-tag{background:#f7e8bd;color:#9a6a07;border-color:#d9b45c}
   .vm-tag{background:#f7e8bd;color:#9a6a07;border-color:#d9b45c}
   .speech-tag{background:#e2efc8;color:#476b0d;border-color:#a9c69b}
   .unclear-tag{background:#f3ecd4;color:#7a5a05;border-color:#cbb26a}
@@ -342,7 +352,7 @@ input:not([type=checkbox]),textarea{padding:14px;min-height:48px}
    Status line, number pill, and Screen-awake pill center on mobile; the
    wake pill is larger and readable in light mode. Duo 1/2 toggle sits at
    the right of the Live transcript summary. */
-#transcript-panel summary{display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none}
+#transcript-panel summary{display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none;cursor:default}
 #transcript-panel summary::-webkit-details-marker{display:none}
 .duo-line-toggle{display:inline-flex;gap:0;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex-shrink:0}
 .duo-line-toggle[hidden]{display:none!important}

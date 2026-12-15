@@ -395,3 +395,30 @@ test('voicemail prompt loop arms message; empty bin is nonblocking (Dec 14)', as
   assert.ok(server.includes('persistScheduled'), 'state writes coalesce during live calls');
   assert.ok(server.includes('i+=32'), 'record deletion runs in parallel batches');
 });
+
+
+test('transcript colors + scroll lock + no tap-to-collapse (Dec 14)', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const [app, css, html] = await Promise.all([
+    readFile(resolve(rootDir, 'public/app.js'), 'utf8'),
+    readFile(resolve(rootDir, 'public/style.css'), 'utf8'),
+    readFile(resolve(rootDir, 'public/index.html'), 'utf8'),
+  ]);
+  // SYSTEM is slate-blue, distinct from voicemail amber; the persona's
+  // left voicemail message is green-tinted.
+  assert.match(css, /\.transcript p\.kind-system\{border-left-color:#7aa2f7/, 'system stripe is blue, not amber');
+  assert.match(css, /\.transcript p\.kind-voicemail-message\{border-left:3px dashed var\(--lime\);background:rgba\(201,242,109/, 'voicemail message is green-tinted');
+  assert.ok(css.includes('.system-tag{'), 'system tag has its own colors');
+  // Scroll lock: wheel-up unlocks instantly, scroll position re-locks at
+  // the bottom, caption ticks respect the lock instead of a captured
+  // nearBottom flag.
+  assert.ok(app.includes('transcriptScrollLocked'), 'auto-scroll is an operator-controlled lock');
+  assert.ok(app.includes("if(e.deltaY<0)transcriptScrollLocked=false"), 'wheel-up unlocks before the next caption tick');
+  assert.ok(app.includes('transcriptDistanceFromBottom(t)<=32'), 'scrolling back to the bottom re-locks');
+  assert.ok(!app.includes('cap.nearBottom'), 'caption tick no longer yanks on a stale nearBottom capture');
+  assert.ok(!app.includes('nearBottom'), 'nearBottom capture is gone entirely');
+  // Header keeps its label, loses tap-to-collapse.
+  assert.ok(html.includes('>Live transcript</span>'), 'Live transcript label stays');
+  assert.ok(!html.includes('tap to collapse'), 'tap-to-collapse hint removed');
+  assert.ok(app.includes("closest?.('#transcript-panel > summary')"), 'summary click no longer toggles the panel');
+});

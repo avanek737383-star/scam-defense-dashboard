@@ -487,7 +487,7 @@ function renderCaseCallPanel(){
   if(casePanelKey===key)return;
   casePanelKey=key;
   const sp=$('#session-pill');
-  $('#transcript')?.replaceChildren();
+  $('#transcript')?.replaceChildren();resetTranscriptScrollLock();
   if(caseCall){
     for(const t of caseCall.transcript||[])appendTranscript(t,{instant:true,targetPhone:caseCall.phone});
     showCallState({...caseCall,ended:true,reason:`Most recent call for this case (saved, not live) · ${caseCall.reason||caseCall.status||'Call ended'}`});
@@ -783,6 +783,27 @@ function speakInactiveNotice(onDone){
 }
 
 let currentStreamingTurn=null;
+// Transcript auto-scroll lock (Andrew, Dec 14, 2026): following the live
+// tail is a lock the operator controls. Scrolling up unlocks it and the
+// view stays put while lines stream in; scrolling back to the bottom
+// re-locks and following resumes. The old code captured "near bottom" once
+// when a line started and then yanked to the bottom every caption tick,
+// fighting any attempt to scroll up mid-stream (glitchy da-da-da climb,
+// never reaching the top).
+let transcriptScrollLocked=true,transcriptScrollWired=false;
+function transcriptDistanceFromBottom(t){return t.scrollHeight-t.clientHeight-t.scrollTop;}
+function scrollTranscriptToBottom(t){if(t&&transcriptScrollLocked)t.scrollTop=t.scrollHeight;}
+function wireTranscriptScroll(t){
+  if(!t||transcriptScrollWired)return;
+  transcriptScrollWired=true;
+  // Wheel-up unlocks immediately, before the scroll event lands, so the
+  // next 60ms caption tick cannot yank the view back down mid-gesture.
+  t.addEventListener('wheel',e=>{if(e.deltaY<0)transcriptScrollLocked=false;},{passive:true});
+  // Scrollbar drags and touch drags land here: away from the bottom
+  // unlocks, back within a line of the bottom re-locks.
+  t.addEventListener('scroll',()=>{transcriptScrollLocked=transcriptDistanceFromBottom(t)<=32;},{passive:true});
+}
+function resetTranscriptScrollLock(){transcriptScrollLocked=true;scrollTranscriptToBottom($('#transcript'));}
 // Caption pacing is tied to the AI audio the operator actually hears. The
 // monitor schedules every AI buffer on the WebAudio clock (playTimes), so a
 // caption's words now advance with the audible playback position of its own
@@ -823,7 +844,7 @@ function tickAiCaptions(){
   const shown=Math.min(words.length,Math.ceil(progress*words.length));
   const bodyEl=cap.el.querySelector('.transcript-body');
   if(bodyEl)bodyEl.textContent=words.slice(0,shown).join(' ');
-  if(cap.nearBottom){const t=$('#transcript');if(t)t.scrollTop=t.scrollHeight;}
+  scrollTranscriptToBottom($('#transcript'));
   if(progress>=1){aiCaptionQueue.shift();finishCaption(cap);}
 }
 function finalizeStreamingTurn(){
@@ -839,18 +860,18 @@ function finalizeStreamingTurn(){
   }
 }
 
-function streamWordsIntoElement(p, cleanText, durationMs, nearBottom, transcript){
+function streamWordsIntoElement(p, cleanText, durationMs, transcript){
   const dur = durationMs || Math.max(1200, cleanText.split(/\s+/).length * 280);
-  const cap={el:p,fullText:cleanText,durationMs:dur,bytesTotal:Math.round(dur*8),bytesSeen:0,startByte:null,enqueuedAt:Date.now(),nearBottom};
+  const cap={el:p,fullText:cleanText,durationMs:dur,bytesTotal:Math.round(dur*8),bytesSeen:0,startByte:null,enqueuedAt:Date.now()};
   aiCaptionQueue.push(cap);
   currentStreamingTurn={el:p,timer:null,fullText:cleanText};
   if(!aiCaptionTimer)aiCaptionTimer=setInterval(tickAiCaptions,60);
-  if(nearBottom)transcript.scrollTop=transcript.scrollHeight;
+  scrollTranscriptToBottom(transcript);
 }
 
 function appendTranscript(d,{instant=false,targetPhone}={}){
   const transcript=$('#transcript');if(!transcript)return;
-  const nearBottom=transcript.scrollHeight-transcript.clientHeight-transcript.scrollTop<80;
+  wireTranscriptScroll(transcript);
   finalizeStreamingTurn();
   $('#scammer-live-pulse')?.remove();
   const p=document.createElement('p');
@@ -888,7 +909,7 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     if(!instant&&cleanText.length>3){
       p.innerHTML=`<strong class="transcript-speaker">${esc(speakerName)}:</strong> <span class="transcript-body"></span><span class="typing-cursor">▌</span>`;
       transcript.append(p);
-      streamWordsIntoElement(p,cleanText,d.durationMs,nearBottom,transcript);
+      streamWordsIntoElement(p,cleanText,d.durationMs,transcript);
     }else{
       p.innerHTML=`<strong class="transcript-speaker">${esc(speakerName)}:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
       transcript.append(p);
@@ -899,7 +920,7 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     transcript.append(p);
   }
   while(transcript.children.length>100)transcript.firstChild.remove();
-  if(nearBottom)transcript.scrollTop=transcript.scrollHeight;
+  scrollTranscriptToBottom(transcript);
 }
 
 function connect(){
@@ -923,7 +944,7 @@ function connect(){
     if(d.type==='snapshot'){
       if(d.profile)personaName=d.profile.name;
       const targetPhone=savedCases.find(item=>item.id===d.caseId)?.phone||d.phone;
-      $('#transcript').replaceChildren();for(const t of d.transcript||[])appendTranscript(t,{instant:true,targetPhone});
+      $('#transcript').replaceChildren();resetTranscriptScrollLock();for(const t of d.transcript||[])appendTranscript(t,{instant:true,targetPhone});
       if(d.duoPartnerId&&!endedCallIds.has(d.duoPartnerId)){activeDuoPartnerId=d.duoPartnerId;assignDuoLines(callId,activeDuoPartnerId);}
       showCallState({...d,id:callId});
       if(d.queue)updateQueueUI(d.queue);
@@ -1986,7 +2007,17 @@ window.addEventListener('pageshow',()=>{if(audioEnabled)void audioReady({gesture
 window.addEventListener('focus',()=>{void refresh();});
 window.addEventListener('pagehide',()=>{trialStream?.getTracks().forEach(t=>t.stop());});
 if($('#phone-input'))$('#phone-input').value='';
-function syncTranscriptDesktop(){const panel=$('#transcript-panel');if(panel&&window.innerWidth>800)panel.open=true;}
+function syncTranscriptDesktop(){const panel=$('#transcript-panel');if(panel)panel.open=true;}
+// Andrew, Dec 14, 2026: no tap-to-collapse on the Live transcript header.
+// The label stays, the panel stays open; only the Duo 1/2 toggle in the
+// summary remains interactive.
+document.addEventListener('click',e=>{
+  const summary=e.target.closest?.('#transcript-panel > summary');
+  if(summary&&!e.target.closest('.duo-line-toggle'))e.preventDefault();
+});
+document.addEventListener('keydown',e=>{
+  if((e.key==='Enter'||e.key===' ')&&e.target.closest?.('#transcript-panel > summary')&&!e.target.closest('.duo-line-toggle'))e.preventDefault();
+});
 syncTranscriptDesktop();
 window.addEventListener('resize',syncTranscriptDesktop,{passive:true});
 void refresh();
