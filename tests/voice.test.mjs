@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,formatSpokenDigits,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
+import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,isVoicemailRetryPrompt,formatSpokenDigits,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
 const tick=()=>new Promise(r=>setImmediate(r));const spoken=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*7000));const silence=Buffer.alloc(160,255);
 test('mu-law conversion retains speech amplitude and signed polarity',()=>{const p=Int16Array.from([-30000,-8000,-1000,0,1000,8000,30000]);const decoded=decodeMuLaw(encodeMuLaw(p));for(let i=0;i<p.length;i++)assert.ok(Math.abs(decoded[i]-p[i])<Math.max(15,Math.abs(p[i])*.06));assert.equal(wav(p).readUInt32LE(40),14);});
 test('endpointing requires real speech followed by silence',()=>{const d=new EndpointDetector();for(let i=0;i<80;i++)assert.ok(!d.feed(silence).utterance);for(let i=0;i<20;i++)assert.ok(!d.feed(spoken).utterance);let result;for(let i=0;i<35;i++)result=d.feed(silence);assert.ok(result.utterance.length>3000);});
@@ -114,7 +114,7 @@ test('mailbox-full segment arriving during voicemail capture still fires onVoice
   // Posting its row without acting left the repeat queue running.
   const prompts=[];let n=0;
   const v=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},onVoicemail:async text=>{prompts.push(text);},
-    stt:async()=>['Your call has been forwarded to an automated voice messaging system.','Sorry, the voice mailbox cannot accept any more messages.'][n++]||'extra',
+    stt:async()=>['Your call has been forwarded to an automated voice messaging system.','Sorry, the voice mailbox cannot accept any more messages.'][n++]??'extra',
     llm:async()=>{throw Error('Must not converse');},tts:async()=>spoken});
   v.pendingQueue=[spoken,spoken];await v.drain();
   for(let i=0;i<20&&prompts.length<2;i++)await tick();
@@ -416,4 +416,29 @@ test('Dec 13 voicemail fragment, gate, and no fabricated +1',()=>{
   gate.sawBeep=true;gate.beepEnded=true;gate.quietMs=300;
   assert.equal(gate.readyByBeep,false,'needs 700ms quiet after beep');
   gate.quietMs=700;assert.equal(gate.readyByBeep,true);
+});
+
+test('voicemail retry prompt detection (Dec 14 prompt loop)',()=>{
+  assert.ok(isVoicemailRetryPrompt("I couldn't hear you. Please leave a message after the tone."));
+  assert.ok(isVoicemailRetryPrompt('Sorry, I did not get that. Please record your message after the beep.'));
+  assert.ok(isVoicemailRetryPrompt('When you are finished, hang up or press pound.'));
+  assert.equal(isVoicemailRetryPrompt('Hello, who is this?'),false);
+});
+test('voicemail capture captions repeat prompts while the beep wait is pending (Dec 14)',async()=>{
+  const events=[];let n=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},
+    // The real handleVoicemail waits up to 35s for a beep; awaiting it in
+    // drain() froze caption transcription for the whole wait.
+    onVoicemail:()=>new Promise(()=>{}),
+    stt:async()=>['Please leave your name, your number, and a brief message.',"I couldn't hear you. Please leave a message after the tone.",''][n++]??'extra',
+    llm:async()=>{throw Error('Must not converse with voicemail');},tts:async()=>spoken});
+  v.pendingQueue=[spoken,spoken,Buffer.alloc(8000,255)];
+  await v.drain();
+  for(let i=0;i<30&&events.filter(e=>e.type==='transcript').length<3;i++)await tick();
+  const rows=events.filter(e=>e.type==='transcript');
+  assert.equal(rows.length,3,'greeting, repeat prompt, and unrecognized prompt audio all caption during the wait');
+  assert.match(rows[1].text,/couldn't hear you/);
+  assert.equal(rows[2].role,'system');
+  assert.match(rows[2].text,/not recognized/);
+  v.close();
 });

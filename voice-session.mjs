@@ -304,7 +304,7 @@ export class VoiceSession {
       // noise into UNCLEAR turns or letting the model answer tones.
       let toneFrames=0,totalFrames=0;
       for(let off=0;off+160<=input.length;off+=160){totalFrames++;const frame=input.subarray(off,off+160);if(detectTelephonyTone(frame)||detectBeep(frame))toneFrames++;}
-      if(totalFrames>=10&&toneFrames/totalFrames>0.6){this.emit('status',{status:'Ignored telephony tones (no speech)'});return;}
+      if(totalFrames>=10&&toneFrames/totalFrames>0.6){if(this.voicemailCapture)this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail tone heard.',durationMs:Math.round(input.length/8)});this.emit('status',{status:'Ignored telephony tones (no speech)'});return;}
       this.emit('status',{status:'Listening completed; recognizing speech'});
       this.transcribing=true;
       const text=await this.stt(input,{signal:controller.signal}),clean=String(text||'').replace(/[^a-z0-9]/gi,'').toLowerCase();
@@ -319,13 +319,14 @@ export class VoiceSession {
         // flow already paused the session still belongs in the transcript:
         // post it as a voicemail row instead of dropping it (Andrew, Dec 8).
         if(text&&String(text).trim().length>=3&&(!this.conversed||this.finalFlush))this.emit('transcript',{role:'caller',text:displayText,kind:this.conversed?'speech':'voicemail',durationMs:Math.round(input.length/8)});
+        else if(this.voicemailCapture&&input.length/8>=800)this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail prompt audio heard, but the words were not recognized.',durationMs:Math.round(input.length/8)});
         // Capture segments must still be judged (Andrew, Dec 12, 2026): the
         // first greeting fragment arms capture, then a later segment says
         // the mailbox is full. Posting that row without acting on it left
         // the repeat queue running against a full box. Judge the joined
         // capture text so a split announcement still counts.
         this.captureText=[this.captureText,displayText].filter(Boolean).join(' ');
-        if(!this.conversed&&isFullMailboxText(this.captureText)&&!this.finalFlushSilent)await this.onVoicemail(this.captureText,{requireBeep:true});
+        if(!this.conversed&&isFullMailboxText(this.captureText)&&!this.finalFlushSilent)void Promise.resolve().then(()=>this.onVoicemail(this.captureText,{requireBeep:true})).catch(this.onError);
         return;
       }
       const durationMs=Math.round(input.length/8);
@@ -371,14 +372,14 @@ export class VoiceSession {
       // Voicemail and full-mailbox prompts must take precedence over menu digits.
       if(isVoicemailGreeting(text)||isPersonalVoicemailGreeting(text)||isVoicemailGreeting(opening)||isPersonalVoicemailGreeting(opening)){
         this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
-        await this.onVoicemail(opening,{requireBeep:true});return;
+        void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
       }
       // A "press N" menu in a call whose opening already smells like
       // voicemail (callback number, mailbox, leave-a-message) is a voicemail
       // menu: per Andrew's rule the menu is ignored and the message is left
       // after the beep - the digit is NOT pressed.
       if(!this.conversed&&detectIvrMenu(text)&&(this.carrierSuspect||/callback|leave a (?:message|callback)|mailbox|voice ?mail/i.test(opening))){
-        this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});await this.onVoicemail(opening,{requireBeep:true});return;
+        this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
       }
       const ivrDigit=detectIvrMenu(text);
       if(ivrDigit&&this.ivrPresses<6&&(!this.history.some(m=>m.role==='user')||isIvrMenuText(text))){

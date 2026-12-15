@@ -145,6 +145,19 @@ export function isCarrierFragment(text){
     || /^you have reached the (?:voice ?mail|mailbox)\b/.test(t)&&t.length<48;
 }
 export function isPersonalVoicemailGreeting(text){return /\b(?:busy|in a meeting|not here|not available)\b/i.test(text)&&/\b(?:call you (?:right )?back|leave (?:me )?a message)\b/i.test(text);}
+// Voicemail retry prompts (Andrew, Dec 14, 2026): a custom greeting was
+// detected, then the mailbox looped "I couldn't hear you ... leave a
+// message" because the beep was never confirmed. A retry prompt is proof
+// the mailbox is waiting for speech, so the message can go in the quiet
+// gap after it instead of waiting forever for a beep the detector missed.
+export function isVoicemailRetryPrompt(text){
+  const t=String(text||'').replace(/\s+/g,' ');
+  return /\b(?:couldn'?t|could not|didn'?t|did not|can'?t|cannot|unable to)\s+(?:hear|understand)\s+(?:you|anything|that)\b/i.test(t)
+    || /\b(?:didn'?t|did not)\s+(?:get|receive)\s+(?:that|anything|your message)\b/i.test(t)
+    || /\bplease\s+(?:speak|say something|leave|record)\b[^.]{0,80}\b(?:message|after the (?:tone|beep))\b/i.test(t)
+    || /\b(?:leave|record)\s+(?:a\s+|your\s+)?(?:brief\s+|short\s+)?message\s+(?:after|at)\s+the\s+(?:tone|beep)\b/i.test(t)
+    || /\bwhen\s+(?:you(?:'re| are)\s+)?finished\b[^.]{0,60}\b(?:hang up|press\s+(?:pound|#|star|\*))\b/i.test(t);
+}
 function stripStrayDigits(text){
   // A lone digit in a case note ("leave 1 or 2 messages", "press 2") is an
   // instruction fragment, not a case fact: drop standalone single digits from

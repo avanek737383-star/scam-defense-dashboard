@@ -379,3 +379,19 @@ test('call target unlocks immediately when a call ends', async () => {
   assert.ok(app.includes('if(!d.queue?.active){callInMotion=false;renderWagon();}'), 'ended unlocks wagon unless queue active');
   assert.ok(app.includes('[600,1800,3500]'), 'refresh retries after ended');
 });
+
+test('voicemail prompt loop arms message; empty bin is nonblocking (Dec 14)', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const [app, voice, server] = await Promise.all([
+    readFile(resolve(rootDir, 'public/app.js'), 'utf8'),
+    readFile(resolve(rootDir, 'voice-session.mjs'), 'utf8'),
+    readFile(resolve(rootDir, 'server.mjs'), 'utf8'),
+  ]);
+  assert.ok(server.includes('VOICEMAIL_PROMPT_REPEAT'), 'repeat prompt is audited');
+  assert.ok(server.includes('voicemailRepeatReady&&c.voicemailGate.quietMs>=900'), 'message goes in quiet gap after repeat');
+  assert.ok(!voice.includes('await this.onVoicemail'), 'caption drain never awaits the beep wait');
+  assert.ok(app.includes('Confirm empty?'), 'empty bin uses two-click arm, not modal confirm');
+  assert.ok(!app.includes("confirm('Empty entire recycle bin?')"), 'modal confirm froze live status');
+  assert.ok(server.includes('persistScheduled'), 'state writes coalesce during live calls');
+  assert.ok(server.includes('i+=32'), 'record deletion runs in parallel batches');
+});

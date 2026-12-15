@@ -1852,11 +1852,26 @@ if($('#switch-duo'))$('#switch-duo').onclick=()=>switchToDuoPartner('Operator sw
 document.querySelectorAll('.duo-line-btn').forEach(btn=>btn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();monitorDuoLine(Number(btn.dataset.duoLine));}));
 
 if($('#empty-trash')){
+  // Two-click arm instead of confirm(): the modal froze live call status
+  // rendering while a call was going (Andrew, Dec 14, 2026). First click
+  // arms for 5s, second empties; the call panel keeps updating throughout.
+  let emptyTrashArmedUntil=0,emptyTrashTimer=null;
   $('#empty-trash').onclick=()=>{
-    if(confirm('Empty entire recycle bin?'))action(async()=>{
-      await api('/api/trash',{method:'DELETE'});
-      message('Recycle bin emptied');
-      refresh();
+    const btn=$('#empty-trash');
+    if(Date.now()>emptyTrashArmedUntil){
+      emptyTrashArmedUntil=Date.now()+5000;
+      btn.textContent='Confirm empty?';
+      clearTimeout(emptyTrashTimer);
+      emptyTrashTimer=setTimeout(()=>{btn.textContent='Empty bin';emptyTrashArmedUntil=0;},5000);
+      return;
+    }
+    clearTimeout(emptyTrashTimer);emptyTrashArmedUntil=0;btn.textContent='Empty bin';btn.disabled=true;
+    action(async()=>{
+      try{
+        await api('/api/trash',{method:'DELETE'});
+        message('Recycle bin emptied');
+        void refresh();
+      }finally{btn.disabled=false;}
     });
   };
 }

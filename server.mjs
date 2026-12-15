@@ -11,7 +11,7 @@ import {applyCarrierStatus} from './call-state.mjs';
 import {purgeCaseRecord,binCaseRecord,detectObservedPitch} from './case-notes.mjs';
 import {availableVoiceProfiles,createCallProfile,contextError,getCallbackMessage} from './call-profile.mjs';
 import {PacedMonitorAudio} from './monitor-audio.mjs';
-import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber,isFullMailboxText,isDisconnectedNumberText} from './audio.mjs';
+import {transcribe,reply,synthesize,wav,decodeMuLaw,VoicemailGate,voicemailGateReady,GREETING,GREETINGS,getRandomGreeting,THINKING_CUE,THINKING_CUES,VOICEMAIL_MESSAGE,normalizePhoneNumber,isFullMailboxText,isDisconnectedNumberText,isVoicemailRetryPrompt} from './audio.mjs';
 import {runImageOcr,extractCaseFromOcr} from './case-ocr.mjs';
 export {normalizePhoneNumber};
 const root=fileURLToPath(new URL('.',import.meta.url)),dataDir=process.env.DATA_DIR||join(root,'data');
@@ -55,7 +55,16 @@ function locateRecords(lists){const m=new Map();for(const name of['cases','trash
 function reconcileCases(disk){const baseMap=locateRecords(diskBaseline),diskMap=locateRecords(disk),memMap=locateRecords(store),merged={cases:[],trash:[]};for(const[id,m]of memMap){const d=diskMap.get(id),b=baseMap.get(id);let rec=m.rec,list=m.list;if(d){rec=mergeRecordFields(m.rec,d.rec,b?b.rec:null);if(d.list!==m.list&&b&&d.list!==b.list&&m.list===b.list)list=d.list;}merged[list].push(rec);}for(const[id,d]of diskMap){if(memMap.has(id))continue;const b=baseMap.get(id);if(b&&sameJson(d.rec,b.rec))continue;merged[d.list].push(d.rec);}store.cases=merged.cases;store.trash=merged.trash;}
 function reconcileEvents(disk){const baseById=new Map((diskBaseline.events||[]).filter(e=>e&&e.id).map(e=>[e.id,e])),byId=new Map();for(const e of store.events)if(e&&e.id)byId.set(e.id,e);for(const e of disk.events||[]){if(!e||!e.id||byId.has(e.id))continue;const b=baseById.get(e.id);if(b&&sameJson(e,b))continue;byId.set(e.id,e);}store.events=[...byId.values()].sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));}
 function reconcileWithDisk(disk){if(!disk||typeof disk!=='object')return;reconcileCases(disk);reconcileEvents(disk);}
-let persistQueue=Promise.resolve();function persist(){persistQueue=persistQueue.catch(()=>{}).then(async()=>{try{const disk=JSON.parse(await readFile(stateFile,'utf8'));if(!sameJson(disk,diskBaseline))reconcileWithDisk(disk);}catch(e){if(e.code!=='ENOENT')console.error('State save: could not re-read state.json to reconcile outside edits:',e.message);}const snapshot=JSON.stringify(store,null,2);const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,stateFile);diskBaseline=JSON.parse(snapshot);});return persistQueue;}
+let persistQueue=Promise.resolve(),persistScheduled=false;
+function persist(){
+  // Coalesce bursts (audit + empty-bin + call status): one queued write
+  // snapshots the latest store when it runs, so redundant full-state
+  // writes cannot pile up behind a live call (Andrew, Dec 14, 2026).
+  if(persistScheduled)return persistQueue;
+  persistScheduled=true;
+  persistQueue=persistQueue.catch(()=>{}).then(async()=>{persistScheduled=false;try{const disk=JSON.parse(await readFile(stateFile,'utf8'));if(!sameJson(disk,diskBaseline))reconcileWithDisk(disk);}catch(e){if(e.code!=='ENOENT')console.error('State save: could not re-read state.json to reconcile outside edits:',e.message);}const snapshot=JSON.stringify(store,null,2);const tmp=join(dataDir,'state.json.tmp');await writeFile(tmp,snapshot,{mode:0o600});await rename(tmp,stateFile);diskBaseline=JSON.parse(snapshot);});
+  return persistQueue;
+}
 // Migrate the former latched stop into the new hangup-only control.
 if(store.stopped){store.stopped=false;await persist();}
 function audit(action,detail='',extra=null){const event={id:crypto.randomUUID(),at:new Date().toISOString(),action,detail};if(extra)Object.assign(event,extra);store.events.unshift(event);store.events=store.events.slice(0,150);void persist().catch(()=>console.error('Could not save dashboard state'));}
@@ -103,6 +112,17 @@ function broadcast(callId,event){
      // Disconnected announcement: auto-bin to Inactive numbers the moment
      // the segment lands, no manual binning (Andrew, Dec 14, 2026).
      if(event.role==='caller'&&hasDisconnectedText(joinedCallerText(c)))autoBinDisconnectedCase(c.caseId);
+     // Prompt loop (Andrew, Dec 14, 2026): the mailbox repeated its
+     // "couldn't hear you / leave a message" prompt because no beep was
+     // confirmed. That repeat proves recording is waiting, so arm the
+     // message for the quiet gap after the prompt.
+     if(event.role==='caller'&&c.voicemailActive&&isVoicemailRetryPrompt(event.text)){
+       c.voicemailPromptRepeats=(c.voicemailPromptRepeats||0)+1;
+       c.voicemailRepeatReady=true;
+       audit('VOICEMAIL_PROMPT_REPEAT',`repeat=${c.voicemailPromptRepeats}: ${event.text}`);
+       c.voicemailListener?.();
+       queueMicrotask(()=>{broadcast(c.id,{type:'transcript',role:'system',kind:'voicemail-system',text:'Voicemail prompt repeated — the mailbox is waiting, so the message will go in the quiet gap after the prompt.'});broadcast(c.id,{type:'status',status:'Voicemail prompt repeated; leaving the message in the quiet gap…'});});
+     }
    }
    if(event.type==='status')c.activity=['queued','initiated','ringing','in-progress','completed','failed','busy','no-answer','canceled'].includes(event.status)?'':event.status;
    c.revision=(c.revision||0)+1;event={...callSnapshot(c),...event,callStatus:c.status,revision:c.revision};
@@ -128,11 +148,15 @@ async function deleteCaseRecords(caseIds){
  if(lastCall&&deleted.has(lastCall.caseId))lastCall=null;for(const k of Object.keys(lastCallByPhone))if(lastCallByPhone[k]&&deleted.has(lastCallByPhone[k].caseId))delete lastCallByPhone[k];
  const dir=join(dataDir,'calls');
  let files;try{files=await readdir(dir);}catch(err){if(err.code==='ENOENT')return;throw err;}
- for(const file of files){
-   if(!file.endsWith('.json'))continue;
-   const path=join(dir,file);
-   let record;try{record=JSON.parse(await readFile(path,'utf8'));}catch(err){if(err.code==='ENOENT'||err instanceof SyntaxError)continue;throw err;}
-   if(deleted.has(record.caseId))await rm(path,{force:true});
+ const jsonFiles=files.filter(f=>f.endsWith('.json'));
+ // Parallel batches: emptying the bin used to read hundreds of call
+ // records one at a time while a call was live (Andrew, Dec 14, 2026).
+ for(let i=0;i<jsonFiles.length;i+=32){
+   await Promise.all(jsonFiles.slice(i,i+32).map(async file=>{
+     const path=join(dir,file);
+     let record;try{record=JSON.parse(await readFile(path,'utf8'));}catch(err){if(err.code==='ENOENT'||err instanceof SyntaxError)return;throw err;}
+     if(deleted.has(record.caseId))await rm(path,{force:true});
+   }));
  }
 }
 async function flagPitchIfObserved(callSummary){
@@ -322,22 +346,23 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
    return;
  }
  if(c.voicemailActive||c.voicemailCompleted)return;
- c.voicemailActive=true;
+ c.voicemailActive=true;c.voicemailPromptRepeats=0;c.voicemailRepeatReady=false;
  c.voice?.enterVoicemailCapture?.();
  audit(viaSilenceFallback?'VOICEMAIL_SILENCE_FALLBACK':'VOICEMAIL_DETECTED',viaSilenceFallback?'No far-side speech was transcribed after the answer; leaving the message as a suspected mailbox':'Waiting for a sustained beep or prompt silence');
  broadcast(c.id,{type:'status',status:viaSilenceFallback?'No greeting heard; leaving a voicemail message…':'Voicemail detected; waiting for prompt to finish…'});
  c.voicemailGate.resetQuiet();
  const message=c.profile?.voicemailMessage||VOICEMAIL_MESSAGE;
- const promptReady=()=>voicemailGateReady(c.voicemailGate,{requireBeep});
+ const promptReady=()=>voicemailGateReady(c.voicemailGate,{requireBeep})||(c.voicemailRepeatReady&&c.voicemailGate.quietMs>=900);
  // Prepare the whole message first. The prompt may resume during slow synthesis.
  let audio;
  try{audio=await synthesize(message,{voice:c.profile?.voice,rate:c.profile?.rate});}catch{c.voicemailActive=false;await finish('Could not prepare voicemail message');return;}
- const deadline=Date.now()+35000;
+ const waitStarted=Date.now();let deadline=waitStarted+35000;
  while(!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN&&c.voice&&!c.voice.closed&&c.voicemailActive){
    const ready=await new Promise(resolve=>{
      let done=false;
-     const cleanup=result=>{if(done)return;done=true;clearTimeout(timer);c.voicemailListener=null;c.cancelVoicemail=null;resolve(result);};
+     const cleanup=result=>{if(done)return;done=true;clearTimeout(timer);clearInterval(repeatTimer);c.voicemailListener=null;c.cancelVoicemail=null;resolve(result);};
      const timer=setTimeout(()=>cleanup(false),Math.max(0,deadline-Date.now()));
+     const repeatTimer=setInterval(()=>{if(c.voicemailRepeatReady)deadline=Math.min(waitStarted+60000,Math.max(deadline,Date.now()+15000));if(promptReady())cleanup(true);},250);repeatTimer.unref?.();
      c.cancelVoicemail=()=>cleanup(false);
      c.voicemailListener=()=>{if(promptReady())cleanup(true);};
      c.voicemailListener();
@@ -362,10 +387,11 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
    // instead of talking over it. Greeting capture keeps transcribing
    // throughout.
    c.voicemailGate.resetSpeech();
-   const settleUntil=Date.now()+1500;
+   const readyByRepeat=Boolean(c.voicemailRepeatReady&&!voicemailGateReady(c.voicemailGate,{requireBeep}));
+   const settleUntil=Date.now()+(readyByRepeat?700:1500);
    while(Date.now()<settleUntil&&c.voicemailActive&&!c.ended&&!c.ending&&ws.readyState===WebSocket.OPEN)await new Promise(r=>setTimeout(r,100));
    if(c.ended||c.ending||ws.readyState!==WebSocket.OPEN||!c.voice||c.voice.closed||!c.voicemailActive)return;
-   if(c.voicemailGate.speechMs>=200){/* Prompt resumed: false beep or greeting still talking. Invalidate beep and wait for a genuine one; never talk over it (Dec 13, 2026). */ c.voicemailGate.sawBeep=false;c.voicemailGate.beepEnded=false;c.voicemailGate.beepDone=false;c.voicemailGate.resetQuiet();continue;}
+   if(c.voicemailGate.speechMs>=200){/* Prompt resumed: false beep or greeting still talking. Invalidate beep and wait for a genuine one; never talk over it (Dec 13, 2026). A repeat-armed mailbox stays armed for the next quiet gap. */ c.voicemailGate.sawBeep=false;c.voicemailGate.beepEnded=false;c.voicemailGate.beepDone=false;c.voicemailGate.resetQuiet();continue;}
    if(hasDisconnectedText(joinedCallerText(c))){
      c.voicemailActive=false;
      autoBinDisconnectedCase(c.caseId);
@@ -378,7 +404,7 @@ async function handleVoicemail(c,ws,text,{requireBeep=false,viaSilenceFallback=f
      c.voicemailActive=false;
      c.voicemailGate.resetSpeech();
      const sent=await c.voice.speak(message,c.voice.epoch,undefined,{allowPaused:true,final:true,preparedAudio:audio,kind:'voicemail-message'});
-     if(sent){audit('VOICEMAIL_LEAVING_MESSAGE','Voicemail message sent');return;}
+     if(sent){audit('VOICEMAIL_LEAVING_MESSAGE',readyByRepeat?'Voicemail message sent after repeated prompt (no beep confirmed)':'Voicemail message sent');return;}
    }catch{await finish('Could not play voicemail message');return;}
  }
 }
