@@ -415,8 +415,8 @@ test('voicemail capture keeps queued greeting segments and transcribes them grad
   // the old setMode('paused') wiped the queue, losing the greeting tail.
   v.pendingQueue=[spoken,spoken,spoken];
   await v.drain();
-  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length<3;i++)await tick();
-  const rows=events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').map(e=>e.text);
+  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&['voicemail','voicemail-retry','voicemail-options'].includes(e.kind)).length<3;i++)await tick();
+  const rows=events.filter(e=>e.type==='transcript'&&['voicemail','voicemail-retry','voicemail-options'].includes(e.kind)).map(e=>e.text);
   assert.equal(rows.length,3,'every queued greeting segment survives classification');
   assert.match(rows[1],/numeric page/);
   assert.equal(v.mode,'paused');assert.equal(v.voicemailCapture,true);
@@ -424,8 +424,8 @@ test('voicemail capture keeps queued greeting segments and transcribes them grad
   // Speech arriving during capture (prompt still talking) is captured too.
   for(let i=0;i<30;i++)v.receive(spoken);
   for(let i=0;i<80;i++)v.receive(silence);
-  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length<4;i++)await tick();
-  assert.equal(events.filter(e=>e.type==='transcript'&&e.kind==='voicemail').length,4);
+  for(let i=0;i<20&&events.filter(e=>e.type==='transcript'&&['voicemail','voicemail-retry','voicemail-options'].includes(e.kind)).length<4;i++)await tick();
+  assert.equal(events.filter(e=>e.type==='transcript'&&['voicemail','voicemail-retry','voicemail-options'].includes(e.kind)).length,4);
   v.stopVoicemailCapture();assert.equal(v.voicemailCapture,false);assert.equal(v.detector.maxMs,12000);
   v.close();
 });
@@ -573,4 +573,47 @@ test('partial voicemail with no beep or message hangs up; operator resume cancel
   await new Promise(r=>setTimeout(r,100));
   assert.equal(goodbyes2,0,'operator resume cancels the partial-voicemail hangup');
   v2.close();
+});
+
+test('first beep survives greeting STT finishing after beep+silence (Helen, Dec 19)',()=>{
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*2500));
+  const silence=encodeMuLaw(new Int16Array(160));
+  const gate=new VoicemailGate({silenceMs:4200,beepMs:160,afterBeepMs:250,quietThreshold:750});
+  for(let i=0;i<15;i++)gate.feed(beep);
+  for(let i=0;i<50;i++)gate.feed(silence); // 1s quiet after beep, STT still running
+  gate.resetQuiet(); // greeting classification lands now
+  assert.ok(voicemailGateReady(gate,{requireBeep:true}),'gate opens in first recording window, no nothing-recorded loop');
+});
+
+test('retry prompt with delivery-options phrase is not post-message options (Helen, Dec 19)',async()=>{
+  const {isMailboxOptionsText}=await import('../audio.mjs');
+  assert.equal(isVoicemailRetryPrompt('nothing has been recorded record your message after the tone simply hang up when done, or for delivery options, press the pound sign'),true);
+  assert.equal(isMailboxOptionsText('nothing has been recorded record your message after the tone simply hang up when done, or for delivery options, press the pound sign'),false);
+  assert.equal(isMailboxOptionsText('Up when done, or for delivery options, press the pound sign.'),true);
+  // And in capture it captions as mailbox prompt without hanging up.
+  let goodbyes=0;const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onGoodbye:()=>goodbyes++,
+    partialVoicemailHangupMs:5000,silenceFallbackMs:0,
+    stt:async()=>'Nothing has been recorded. Record your message after the tone. Simply hang up when done, or for delivery options, press the pound sign.',
+    llm:async()=>{throw Error('Must not converse with voicemail');},tts:async()=>spoken});
+  v.enterVoicemailCapture();v.queueUtterance(Buffer.from(spoken));await v.drain();await tick();
+  assert.equal(goodbyes,0,'retry prompt never hangs up before the message');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.kind==='voicemail-retry'&&typeof e.audioAt==='number'));
+  v.close();
+});
+
+test('mailbox options after the final message hang up promptly (Helen, Dec 19)',async()=>{
+  let goodbyes=0;const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onGoodbye:()=>goodbyes++,
+    partialVoicemailHangupMs:5000,silenceFallbackMs:0,
+    stt:async()=>'To replay your message, press 1. For delivery options, press the pound sign.',
+    llm:async()=>{throw Error('Must not converse with voicemail');},tts:async()=>spoken});
+  v.enterVoicemailCapture();
+  await v.speak('Hello, this is Helen calling back. Thank you.',v.epoch,undefined,{allowPaused:true,final:true,preparedAudio:spoken,kind:'voicemail-message'});
+  v.markPlayed(v.mark);
+  const before=goodbyes;
+  v.queueUtterance(Buffer.from(spoken));await v.drain();await tick();
+  assert.ok(goodbyes>before,'options caption after message triggers hangup');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.kind==='voicemail-options'));
+  v.close();
 });

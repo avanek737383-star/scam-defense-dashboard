@@ -910,7 +910,7 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
   finalizeStreamingTurn();
   $('#scammer-live-pulse')?.remove();
   const p=document.createElement('p');
-  const isVm=d.kind==='voicemail'||(d.role==='caller'&&d.kind!=='screening'&&isVoicemailText(d.text));
+  const isVm=['voicemail','voicemail-retry','voicemail-options'].includes(d.kind)||(d.role==='caller'&&d.kind!=='screening'&&isVoicemailText(d.text));
   const isUnclear=d.kind==='unclear';
   const isAi=d.role==='ai';
   const isSystem=d.role==='system'||d.kind==='voicemail-system';
@@ -934,7 +934,8 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     transcript.append(p);
   }else if(isVm){
     p.className='kind-voicemail';
-    p.innerHTML=`<span class="transcript-tag vm-tag">${d.kind==='screening'?'☎️ Screening':'📼 Voicemail'}</span> <span class="transcript-body">${esc(cleanText)}</span>`;
+    const vmLabel=d.kind==='screening'?'☎️ Screening':d.kind==='voicemail-options'?'📼 Mailbox options':d.kind==='voicemail-retry'?'📼 Mailbox prompt':'📼 Voicemail';
+    p.innerHTML=`<span class="transcript-tag vm-tag">${vmLabel}</span> <span class="transcript-body">${esc(cleanText)}</span>`;
     transcript.append(p);
   }else if(isAi){
     p.className=isVmMessage?'kind-ai kind-voicemail-message':'kind-ai';
@@ -954,6 +955,13 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
     p.innerHTML=`<span class="transcript-tag speech-tag">🟢 Spoken</span> <strong class="transcript-speaker">Scammer:</strong> <span class="transcript-body">${esc(cleanText)}</span>`;
     transcript.append(p);
   }
+  // Late STT captions slot into audio order (Helen, Dec 19, 2026): a
+  // mailbox prompt segment that finished transcribing after the persona
+  // spoke must not read as post-message options.
+  const audioKey=d.audioAt||(d.at?Date.parse(d.at):Date.now());
+  p.dataset.audioAt=audioKey;
+  let later=[...transcript.children].find(el=>el!==p&&Number(el.dataset.audioAt||0)>audioKey);
+  if(later)transcript.insertBefore(p,later);
   while(transcript.children.length>100)transcript.firstChild.remove();
   scrollTranscriptToBottom(transcript);
   return p;

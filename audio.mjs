@@ -159,11 +159,22 @@ export function isPersonalVoicemailGreeting(text){return /\b(?:busy|in a meeting
 // gap after it instead of waiting forever for a beep the detector missed.
 export function isVoicemailRetryPrompt(text){
   const t=String(text||'').replace(/\s+/g,' ');
-  return /\b(?:couldn'?t|could not|didn'?t|did not|can'?t|cannot|unable to)\s+(?:hear|understand)\s+(?:you|anything|that)\b/i.test(t)
+  return /\bnothing has been (?:recorded|said yet)\b/i.test(t)
+    || /\b(?:couldn'?t|could not|didn'?t|did not|can'?t|cannot|unable to)\s+(?:hear|understand)\s+(?:you|anything|that)\b/i.test(t)
     || /\b(?:didn'?t|did not)\s+(?:get|receive)\s+(?:that|anything|your message)\b/i.test(t)
     || /\bplease\s+(?:speak|say something|leave|record)\b[^.]{0,80}\b(?:message|after the (?:tone|beep))\b/i.test(t)
     || /\b(?:leave|record)\s+(?:a\s+|your\s+)?(?:brief\s+|short\s+)?message\s+(?:after|at)\s+the\s+(?:tone|beep)\b/i.test(t)
     || /\bwhen\s+(?:you(?:'re| are)\s+)?finished\b[^.]{0,60}\b(?:hang up|press\s+(?:pound|#|star|\*))\b/i.test(t);
+}
+// Post-message mailbox options (Andrew, Dec 19, 2026): "for delivery
+// options press pound" ALSO appears inside the pre-recording retry prompt
+// ("Nothing has been recorded... simply hang up when done, or for delivery
+// options..."), so that phrase alone must never hang up before the message
+// or caption as post-message options. A retry marker wins.
+export function isMailboxOptionsText(text){
+  const t=String(text||'');
+  if(isVoicemailRetryPrompt(t))return false;
+  return /\bto replay your message\b|\bto continue recording\b|\bdelete and re-?record\b|\bfor delivery options\b|\bto send this message now\b|\bmessage (?:sent|saved|delivered)\b/i.test(t);
 }
 function stripStrayDigits(text){
   // A lone digit in a case note ("leave 1 or 2 messages", "press 2") is an
@@ -231,7 +242,10 @@ export class VoicemailGate {
   reset(){this.quietMs=0;this.toneMs=0;this.beepEnded=false;this.sawBeep=false;this.speechMs=0;this.beepTailMs=0;this.beepDone=false;}
   // Clear only the quiet window (used when a greeting is first detected):
   // a beep that started during recognition must not be thrown away.
-  resetQuiet(){this.quietMs=0;}
+  // First-beep fix (Helen, Dec 19, 2026): greeting STT finished AFTER the
+  // beep and its following silence; clearing quiet here threw that silence
+  // away and the gate never re-opened before "nothing has been recorded".
+  resetQuiet(){if(!this.beepEnded)this.quietMs=0;}
   // Carrier speech energy (non-quiet, non-beep audio) since the last reset:
   // lets the voicemail flow notice the carrier talking over a message.
   resetSpeech(){this.speechMs=0;}
@@ -240,9 +254,9 @@ export class VoicemailGate {
       const frame=bytes.subarray(offset,offset+160),pcm=decodeMuLaw(frame),ms=frame.length/8;
       let sum=0;for(const v of pcm)sum+=v*v;
       const quiet=Math.sqrt(sum/Math.max(1,pcm.length))<this.quietThreshold;
-      if(detectBeep(frame)){this.toneMs+=ms;if(this.toneMs>=this.beepMs)this.sawBeep=true;this.quietMs=0;this.beepEnded=false;this.beepTailMs=0;this.beepDone=false;}
-      else if(quiet){if(this.toneMs>=this.beepMs)this.beepEnded=true;this.toneMs=0;this.quietMs+=ms;if(this.sawBeep){this.beepTailMs+=ms;if(this.beepTailMs>=200)this.beepDone=true;}}
-      else{this.toneMs=0;this.quietMs=0;this.beepEnded=false;this.speechMs+=ms;/* Speech resuming after a tone-like sound means the greeting is still talking (Dec 13, 2026): it must never complete the beep gate. */ this.beepTailMs=0;this.beepDone=false;}
+      if(detectBeep(frame,{minRms:600,minConcentration:.60})){this.toneMs+=ms;if(this.toneMs>=this.beepMs)this.sawBeep=true;this.quietMs=0;this.beepEnded=false;this.beepTailMs=0;this.beepDone=false;}
+      else if(quiet){if(this.toneMs>=this.beepMs)this.beepEnded=true;this.toneMs=Math.max(0,this.toneMs-ms);this.quietMs+=ms;if(this.sawBeep){this.beepTailMs+=ms;if(this.beepTailMs>=200)this.beepDone=true;}}
+      else{this.toneMs=Math.max(0,this.toneMs-ms*2);this.quietMs=0;this.beepEnded=false;this.speechMs+=ms;/* Speech resuming after a tone-like sound means the greeting is still talking (Dec 13, 2026): it must never complete the beep gate. */ this.beepTailMs=0;this.beepDone=false;}
     }
     return this.ready;
   }
@@ -270,9 +284,9 @@ export function detectTelephonyTone(bytes){
   }
   return false;
 }
-export function detectBeep(bytes){
-  const pcm=decodeMuLaw(bytes);let energy=0;for(let i=0;i<pcm.length;i++)energy+=pcm[i]*i*0+pcm[i]*pcm[i];
-  if(Math.sqrt(energy/Math.max(1,pcm.length))<950)return false;
+export function detectBeep(bytes,{minRms=950,minConcentration=.72}={}){
+  const pcm=decodeMuLaw(bytes);let energy=0;for(let i=0;i<pcm.length;i++)energy+=pcm[i]*pcm[i];
+  if(Math.sqrt(energy/Math.max(1,pcm.length))<minRms)return false;
   let zc=0;for(let i=1;i<pcm.length;i++)if((pcm[i]>=0&&pcm[i-1]<0)||(pcm[i]<0&&pcm[i-1]>=0))zc++;
   const zcr=zc/pcm.length;if(zcr<0.16||zcr>0.36)return false;
   let maxCorr=0;for(let lag=6;lag<=11;lag++){let corr=0,auto0=0,autol=0;for(let i=0;i<pcm.length-lag;i++){corr+=pcm[i]*pcm[i+lag];auto0+=pcm[i]*pcm[i];autol+=pcm[i+lag]*pcm[i+lag];}const norm=Math.sqrt(auto0*autol);if(norm>0){const r=corr/norm;if(r>maxCorr)maxCorr=r;}}
@@ -283,7 +297,7 @@ export function detectBeep(bytes){
   for(let frequency=750;frequency<=1400;frequency+=25){
     concentration=Math.max(concentration,2*goertzelPower(pcm,frequency)/(Math.max(1,pcm.length)*energy));
   }
-  return concentration>.72;
+  return concentration>minConcentration;
 }
 
 export function decodeMuLaw(bytes) {

@@ -1,11 +1,11 @@
-import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText, isVoicemailRetryPrompt } from './audio.mjs';
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText, isVoicemailRetryPrompt, isMailboxOptionsText } from './audio.mjs';
 
 // Answer wait (Andrew, Dec 14, 2026): persona does not speak on answer.
 // Listen first so the scammer (or voicemail greeting/beep) speaks first;
 // greeting only fires into sustained silence after this window.
 export const ANSWER_WAIT_MS=6000;
 export class VoiceSession {
-  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,greetingQuietMs=2500,postBeepSpeakMs=6000,postBeepQuietMs=700,partialVoicemailHangupMs=32000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
+  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,greetingQuietMs=2500,postBeepSpeakMs=3500,postBeepQuietMs=700,partialVoicemailHangupMs=32000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
     Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,greetingQuietMs,postBeepSpeakMs,postBeepQuietMs,partialVoicemailHangupMs,profile,stt,llm,tts});
     this.detector=new EndpointDetector({silenceMs});this.baseSilenceMs=silenceMs;
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
@@ -186,7 +186,10 @@ export class VoiceSession {
   // until the operator hung up. A mailbox that never reaches a spoken
   // message is hung up on, not handed back to live conversation.
   fireVoicemailHangup(text){
-    if(this.closed||this.voicemailHangupFired||this.finalMessageStarted||this.conversed)return;
+    // Options AFTER the message (Helen, Dec 19, 2026) must hang up at once:
+    // the old finalMessageStarted guard blocked exactly that case and the
+    // call sat through the menu. Only a message still playing is protected.
+    if(this.closed||this.voicemailHangupFired||this.conversed||(this.finalMessageStarted&&this.playing))return;
     this.voicemailHangupFired=true;this.cancelVoicemailTimers();
     this.emit('transcript',{role:'system',kind:'voicemail-system',text});
     this.emit('status',{status:'Voicemail message window passed; hanging up'});
@@ -320,7 +323,7 @@ export class VoiceSession {
     // then. The mailbox keeps recording throughout, so the message
     // still lands.
     const tail=this.detector.flush();
-    if(tail)this.pendingQueue.push(tail);
+    if(tail)this.queueUtterance(tail);
     if(this.pendingQueue.length){void this.drain();return;}
     this.beepVoicemailFired=true;this.beepLatched=false;this.setMode('paused');
     this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail beep heard after the greeting prompt. This is a mailbox, not a live conversation — leaving the message after the beep.'});
@@ -328,22 +331,30 @@ export class VoiceSession {
     void Promise.resolve().then(()=>this.onVoicemail('Voicemail beep detected',{requireBeep:true})).catch(this.onError);
     this.armPostBeepWatchdog();
   }
+  queueUtterance(utterance){
+    if(!utterance)return;
+    // Caption order is AUDIO order, not STT-completion order (Helen,
+    // Dec 19, 2026): a prompt segment still transcribing when the persona
+    // spoke captioned after her message and read as post-message options.
+    utterance.audioAt=Date.now()-Math.round(utterance.length/8);
+    this.pendingQueue.push(utterance);
+  }
   receive(bytes) {
     if(this.closed)return;
     this.emit('audio',{track:'caller',payload:bytes.toString('base64')});
     {const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;const rms=Math.sqrt(sum/Math.max(1,pcm.length));if(rms>=650)this.lastFarAudioAt=Date.now();if(rms>=300){this.farSoundMs+=bytes.length/8;this.lastFarSoundAt=Date.now();}}
     if(this.voicemailCapture&&!this.finishing){
-      if(detectBeep(bytes)){
+      if(detectBeep(bytes,{minRms:600,minConcentration:.60})){
         this.beepHeardMs+=bytes.length/8;this.lastBeepAt=Date.now();
         if(this.beepHeardMs>=160)this.beepLatched=true;
         // Flush the greeting tail ahead of the beep so it transcribes too.
-        if(this.beepLatched&&!this.captureBeepFlushed){this.captureBeepFlushed=true;this.armPostBeepWatchdog();const tail=this.detector.flush();if(tail){this.pendingQueue.push(tail);void this.drain();}}
+        if(this.beepLatched&&!this.captureBeepFlushed){this.captureBeepFlushed=true;this.armPostBeepWatchdog();const tail=this.detector.flush();if(tail){this.queueUtterance(tail);void this.drain();}}
         return;
       }
       if(Date.now()-this.lastBeepAt>300){this.beepHeardMs=0;this.captureBeepFlushed=false;}
       if(detectTelephonyTone(bytes))return;
       const {utterance}=this.detector.feed(bytes);
-      if(utterance){this.pendingQueue.push(utterance);void this.drain();}
+      if(utterance){this.queueUtterance(utterance);void this.drain();}
       return;
     }
     if(this.mode!=='ai'||this.finishing)return;
@@ -441,7 +452,7 @@ export class VoiceSession {
     }else{this.frames=0;this.busyOverlapNoted=false;}
     if(tone)return;
     const {utterance}=this.detector.feed(bytes);
-    if(utterance){this.pendingQueue.push(utterance);void this.drain();}
+    if(utterance){this.queueUtterance(utterance);void this.drain();}
     else if(this.detector.talking&&voiced&&this.detector.silence===0)this.breathPlayed=false;
     // A breath the moment the caller pauses (~350 ms in), before endpointing,
     // transcription, or generation: the line never sounds empty while we think.
@@ -456,6 +467,7 @@ export class VoiceSession {
     this.cancelIdle();this.pauseCallerSilence();this.busy=true;this.busyOverlapNoted=false;
     if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
     const input=this.pendingQueue.shift();const epoch=this.epoch,controller=new AbortController();this.controller=controller;
+    const audioAt=input.audioAt||Date.now()-Math.round(input.length/8);
     let cueTimer,cuePromise;
     try {
       // Ringback/dial-tone cadence that slips past the per-frame tone check
@@ -478,7 +490,8 @@ export class VoiceSession {
         // A greeting segment that finishes transcribing after the voicemail
         // flow already paused the session still belongs in the transcript:
         // post it as a voicemail row instead of dropping it (Andrew, Dec 8).
-        if(text&&String(text).trim().length>=3&&(!this.conversed||this.finalFlush))this.emit('transcript',{role:'caller',text:displayText,kind:this.conversed?'speech':'voicemail',durationMs:Math.round(input.length/8)});
+        const captureKind=this.conversed?'speech':isMailboxOptionsText(displayText)?'voicemail-options':isVoicemailRetryPrompt(displayText)?'voicemail-retry':'voicemail';
+        if(text&&String(text).trim().length>=3&&(!this.conversed||this.finalFlush))this.emit('transcript',{role:'caller',text:displayText,kind:captureKind,durationMs:Math.round(input.length/8),audioAt});
         else if(this.voicemailCapture&&input.length/8>=800)this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail prompt audio heard, but the words were not recognized.',durationMs:Math.round(input.length/8)});
         // Capture segments must still be judged (Andrew, Dec 12, 2026): the
         // first greeting fragment arms capture, then a later segment says
@@ -491,7 +504,7 @@ export class VoiceSession {
         // Dec 19, 2026): speaking now records nothing, and sitting
         // through the menu only wastes the line. Hang up; if a message
         // was left, hanging up is also what sends it.
-        if(!this.conversed&&!this.finalFlush&&/\bto replay your message\b|\bto continue recording\b|\bdelete and re-?record\b|\bfor delivery options\b|\bto send this message now\b/i.test(displayText)){
+        if(!this.conversed&&!this.finalFlush&&isMailboxOptionsText(displayText)){
           this.fireVoicemailHangup('Mailbox options heard; the recording window has passed, so hanging up instead of sitting in the menu.');
           return;
         }
@@ -615,7 +628,7 @@ export class VoiceSession {
     if(interim)audio=encodeMuLaw(decodeMuLaw(audio).map(v=>v*.6));
     if(remember)this.history.push({role:'assistant',content:text});this.history=this.history.slice(-12);
     const durationMs=Math.round(audio.length/8);
-    this.emit('transcript',{role:'ai',text,interim,durationMs,...(kind?{kind}:{})});
+    this.emit('transcript',{role:'ai',text,interim,durationMs,audioAt:Date.now(),...(kind?{kind}:{})});
     this.emit('transcript_start',{role:'ai',text,interim,durationMs});
     this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playOverlapNoted=false;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
     this.emit('status',{status:interim?'Thinking':'Speaking'});
@@ -648,6 +661,7 @@ export class VoiceSession {
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){
+      this.finishing=false; // options captions after the message must drain (Helen, Dec 19, 2026)
       this.cancelVoicemailTimers();
       this.mode='paused';this.pending=null;this.emit('status',{status:'Message finished; ending call'});
       void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
@@ -673,12 +687,12 @@ export class VoiceSession {
       if(this.mode==='ai'){this.mode='paused';this.voicemailCapture=true;this.detector.maxMs=4500;this.detector.silenceMs=500;}
       else if(this.voicemailCapture){/* keep capturing */}
       else {this.voicemailCapture=true;}
-      const tail=this.detector.flush();if(tail)this.pendingQueue.push(tail);
+      const tail=this.detector.flush();if(tail)this.queueUtterance(tail);
       while(Date.now()<deadline){
         if(this.pending){this.pendingQueue.unshift(this.pending);this.pending=null;}
         if(this.pendingQueue.length&&!this.busy&&!this.playing)void this.drain();
         if(!this.busy&&!this.pendingQueue.length&&!this.pending){
-          const late=this.detector.flush();if(late){this.pendingQueue.push(late);continue;}
+          const late=this.detector.flush();if(late){this.queueUtterance(late);continue;}
           break;
         }
         await new Promise(r=>setTimeout(r,100));
