@@ -15,6 +15,9 @@ import {
   getRandomThinkingCue,
   THINKING_CUES,
   detectIvrMenu,
+  dtmfTone,
+  decodeMuLaw,
+  DTMF_TONE_MS,
   callerEnded,
   isIvrMenuText,
   isCallScreeningPrompt,
@@ -307,8 +310,10 @@ test('desktop carousel momentum debounce and +50% test/call volume (Dec 14, 2026
   assert.ok(app.includes('newImpulse'), 'A fresh impulse must re-arm so the next swipe is not eaten by momentum');
   assert.ok(app.includes('e.deltaMode===1?16'), 'Line-mode wheel deltas must be normalized');
   assert.match(css, /@media\(min-width:801px\)\{\.wagon-track\{overflow-x:hidden/, 'Desktop track must not native-scroll on momentum');
-  // Call monitor 2.25 -> 3.375 and test sound 0.9 -> 1.35 (+50% each).
-  assert.ok(app.includes('MONITOR_GAIN=3.375'), 'Call monitor gain must be +50%');
+  // Call monitor was 3.375 after Dec 14 +50%; Dec 19 live test found it
+  // very crackly (hard clipping), so it is 1.75 behind a limiter now --
+  // see the DTMF/monitor test below. Test sound stays 1.35.
+  assert.ok(app.includes('MONITOR_GAIN=1.75'), 'Call monitor gain must be the de-clipped 1.75');
   assert.ok(app.includes('TEST_SOUND_GAIN=1.35'), 'Test sound gain must be +50%');
   assert.equal(app.includes('monitorGain.gain.value=2.25'), false, 'Old monitor gain must be gone');
   // Smooth motion: eased rAF animation, clone-aware wrap (one stride,
@@ -437,4 +442,43 @@ test('transcript colors + scroll lock + no tap-to-collapse (Dec 14)', async () =
   assert.ok(html.includes('>Live transcript</span>'), 'Live transcript label stays');
   assert.ok(!html.includes('tap to collapse'), 'tap-to-collapse hint removed');
   assert.ok(app.includes("closest?.('#transcript-panel > summary')"), 'summary click no longer toggles the panel');
+});
+
+test('DTMF instant feedback, short clean tone, de-clipped monitor (Dec 19, 2026)', async () => {
+  // Tone: 140ms, peak ~0.60 full scale (was 250ms / 0.90), faded ends.
+  assert.equal(DTMF_TONE_MS, 140);
+  const tone = dtmfTone('#');
+  assert.equal(tone.length, 140 * 8, 'DTMF tone must be 140ms at 8kHz');
+  const pcm = decodeMuLaw(tone);
+  const peak = Math.max(...pcm.map(v => Math.abs(v))) / 32767;
+  assert.ok(peak > 0.45 && peak <= 0.65, `DTMF peak must be strong but not hot, got ${peak}`);
+  assert.ok(Math.abs(pcm[0]) < 200 && Math.abs(pcm[pcm.length - 1]) < 200, 'DTMF ends must fade, not click');
+  assert.equal(dtmfTone('x'), null);
+
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const [app, html, server] = await Promise.all([
+    readFile(resolve(rootDir, 'public/app.js'), 'utf8'),
+    readFile(resolve(rootDir, 'public/index.html'), 'utf8'),
+    readFile(resolve(rootDir, 'server.mjs'), 'utf8'),
+  ]);
+  // Optimistic transcript + feedback on the press, deduped vs saved line;
+  // tone rows bypass the AI caption queue that hid [Tone: #] live.
+  assert.ok(app.includes('function sendDtmfDigits('), 'one optimistic DTMF sender for keypad/keyboard/PIN');
+  assert.ok(app.includes("kind:'dtmf-optimistic'"), 'optimistic tone line is marked');
+  assert.ok(app.includes('data-optimistic-tone'), 'saved tone line dedupes the optimistic one');
+  assert.ok(app.includes('Sending tone'), 'press gives immediate status feedback');
+  assert.equal(app.includes("action:'dtmf',digit:key"), false, 'no non-optimistic DTMF path remains');
+  // #message must exist or message() feedback is invisible.
+  assert.ok(html.includes('id="message"'), 'message element exists for tone feedback');
+  // Server broadcasts the press before sending, validates digits.
+  assert.ok(server.includes('sending tone'), 'server broadcasts tone press before sending');
+  assert.ok(server.includes("error:'No valid tone digits'"), 'server rejects empty DTMF');
+  // Monitor: lower gain + limiter, no 3.375 hard clipping.
+  assert.ok(app.includes('MONITOR_GAIN=1.75'));
+  assert.equal(app.includes('MONITOR_GAIN=3.375'), false, 'clipping monitor gain is gone');
+  assert.ok(app.includes('createDynamicsCompressor'), 'monitor has a limiter');
+  assert.ok(app.includes('monitorGain.connect(monitorCompressor)'), 'limiter sits after monitor gain');
+  // Caller jitter/resampling: 160ms buffers, 90ms underrun headroom+fade.
+  assert.ok(app.includes("track==='caller'?1280:640"), 'caller audio accumulates 160ms buffers');
+  assert.ok(app.includes('t=now+0.09'), 'underrun restart keeps jitter headroom');
 });

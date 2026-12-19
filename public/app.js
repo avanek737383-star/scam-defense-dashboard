@@ -3,10 +3,14 @@ let active=null,ws=null,audioContext=null,listening=true,playTimes={},nodes=new 
 let currentWagonIndex=0,savedCases=[],twilioConfigured=false,systemStopped=false,calling=false,wagonSignature="",lastRemovedCase=null,editingCaseId=null,scrollIntent=0,restoredLastCall=false,lastCallSnapshot=null;
 let testSoundPlaying=false;
 // Andrew, Dec 14, 2026: call-monitor and test-sound volume +50% again
-// (monitor 2.25 -> 3.375, recorded test sound 0.9 -> 1.35). The synth
-// test fallback routes through monitorGain, so it inherits the raise.
-const MONITOR_GAIN=3.375,TEST_SOUND_GAIN=1.35;
-let audioEnabled=false,monitorGain=null,monitorAnalyser=null,audioResumePromise=null,lastAudioAt=0,lastScheduledAt=0,lastMonitorMessageAt=0,personaName="Arthur";
+// (monitor 2.25 -> 3.375, recorded test sound 0.9 -> 1.35).
+// Andrew live test, Dec 19, 2026: louder but VERY crackly. 3.375x on
+// near-full-scale mu-law (a Google Voice beep/tone, the DTMF monitor copy,
+// caller+persona summed) is hard clipping, which is the crackle. Monitor
+// gain drops to 1.75 and a DynamicsCompressor limiter sits after it, so
+// quiet speech stays up while hot tones are squashed instead of clipped.
+const MONITOR_GAIN=1.75,TEST_SOUND_GAIN=1.35;
+let audioEnabled=false,monitorGain=null,monitorCompressor=null,monitorAnalyser=null,audioResumePromise=null,lastAudioAt=0,lastScheduledAt=0,lastMonitorMessageAt=0,personaName="Arthur";
 const caseRepeatCounts=new Map(),caseDirectVm=new Map(),settingsSyncTimers=new Map(),settingsSyncSeq=new Map();
 try{
   const rep=JSON.parse(localStorage.getItem('scam_repeat_counts_v1')||'{}');
@@ -883,6 +887,26 @@ function streamWordsIntoElement(p, cleanText, durationMs, transcript){
 function appendTranscript(d,{instant=false,targetPhone}={}){
   const transcript=$('#transcript');if(!transcript)return;
   wireTranscriptScroll(transcript);
+  // DTMF lines render instantly as system rows (Andrew, Dec 19, 2026: the
+  // saved [Tone: #] never showed live). As role 'ai' they entered the
+  // caption-pacing queue, which waits on AI-audio bytes that had already
+  // flushed before the tone caption was emitted, so the line sat behind
+  // earlier captions. An optimistic line from the key press is deduped
+  // against the saved line when it arrives, never doubled.
+  const toneMatch=/^\[Tone:\s*([0-9*#])\]$/.exec(String(d.text||'').trim());
+  if(toneMatch){
+    if(d.kind!=='dtmf-optimistic'){
+      const pending=transcript.querySelector(`p[data-optimistic-tone="${toneMatch[1]}"]`);
+      if(pending){pending.removeAttribute('data-optimistic-tone');scrollTranscriptToBottom(transcript);return pending;}
+    }
+    const toneEl=document.createElement('p');toneEl.className='kind-system kind-dtmf';
+    if(d.kind==='dtmf-optimistic')toneEl.dataset.optimisticTone=toneMatch[1];
+    toneEl.innerHTML=`<span class="transcript-tag system-tag">⌁ Tone</span> <span class="transcript-body">${esc('[Tone: '+toneMatch[1]+']')}</span>`;
+    transcript.append(toneEl);
+    while(transcript.children.length>100)transcript.firstChild.remove();
+    scrollTranscriptToBottom(transcript);
+    return toneEl;
+  }
   finalizeStreamingTurn();
   $('#scammer-live-pulse')?.remove();
   const p=document.createElement('p');
@@ -932,6 +956,7 @@ function appendTranscript(d,{instant=false,targetPhone}={}){
   }
   while(transcript.children.length>100)transcript.firstChild.remove();
   scrollTranscriptToBottom(transcript);
+  return p;
 }
 
 function connect(){
@@ -1095,14 +1120,21 @@ function updateAudioHealth(){
   $('#test-sound').title=audioEnabled?'':'Turn Sound on to use Test Sound';
 }
 
+function buildMonitorGraph(initialGain){
+  monitorGain=audioContext.createGain();monitorGain.gain.value=initialGain;
+  monitorCompressor=audioContext.createDynamicsCompressor();
+  monitorCompressor.threshold.value=-16;monitorCompressor.knee.value=12;
+  monitorCompressor.ratio.value=16;monitorCompressor.attack.value=0.002;monitorCompressor.release.value=0.18;
+  monitorAnalyser=audioContext.createAnalyser();
+  monitorGain.connect(monitorCompressor);monitorCompressor.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
+}
 async function audioReady({gesture=false}={}){
   if(!audioEnabled){updateAudioHealth();return false;}
   try{
     if(!audioContext||audioContext.state==='closed'){
       const Constructor=window.AudioContext||window.webkitAudioContext;
       audioContext=new Constructor({latencyHint:'interactive'});
-      monitorGain=audioContext.createGain();monitorGain.gain.value=MONITOR_GAIN;
-      monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
+      buildMonitorGraph(MONITOR_GAIN);
       audioContext.onstatechange=()=>{updateAudioHealth();if(audioContext?.state==='running')ensureKeepAlive();};
     }
     if(gesture){
@@ -1141,7 +1173,7 @@ async function rebuildAudioGraph(){
   try{
     stopKeepAlive();clearAudio();
     const old=audioContext;
-    audioContext=null;monitorGain=null;monitorAnalyser=null;audioResumePromise=null;
+    audioContext=null;monitorGain=null;monitorCompressor=null;monitorAnalyser=null;audioResumePromise=null;
     playTimes={};audioQueue={};
     for(const k of Object.keys(queueTimers))clearTimeout(queueTimers[k]);
     queueTimers={};
@@ -1248,8 +1280,7 @@ async function testAudioReady(){
     if(!audioContext||audioContext.state==='closed'){
       const Constructor=window.AudioContext||window.webkitAudioContext;
       audioContext=new Constructor({latencyHint:'interactive'});
-      monitorGain=audioContext.createGain();monitorGain.gain.value=0;
-      monitorAnalyser=audioContext.createAnalyser();monitorGain.connect(monitorAnalyser);monitorAnalyser.connect(audioContext.destination);
+      buildMonitorGraph(0);
       audioContext.onstatechange=()=>{updateAudioHealth();};
     }
     if(monitorGain)monitorGain.gain.value=0;
@@ -1303,10 +1334,16 @@ function play(payload,track){
   if(!audioQueue[track])audioQueue[track]=[];
   const raw=atob(payload);
   for(let i=0;i<raw.length;i++)audioQueue[track].push(raw.charCodeAt(i));
-  if(audioQueue[track].length>=640||track==='ai'){
+  // Caller audio arrives as 20ms mu-law frames. Flushing every ~30ms made
+  // tiny 8kHz buffers that the browser resamples independently, so filter
+  // state reset at every boundary -- periodic crackle on pure tones (the
+  // Google Voice beep especially). Accumulate 160ms caller buffers; the
+  // 170ms timer only flushes a held tail. AI audio is already paced into
+  // 100ms chunks server-side and flushes immediately.
+  if(audioQueue[track].length>=(track==='caller'?1280:640)||track==='ai'){
     flushAudio(track);
   }else if(!queueTimers[track]){
-    queueTimers[track]=setTimeout(()=>flushAudio(track),30);
+    queueTimers[track]=setTimeout(()=>flushAudio(track),170);
   }
 }
 
@@ -1332,7 +1369,11 @@ function flushAudio(track){
   const now=audioContext.currentTime;
   let t=playTimes[track]||0;
   if(t<now){
-    t=now+0.045;
+    // Start/underrun: 90ms of jitter headroom (was 45ms, which underran
+    // again on the next late frame) and a 4ms fade-in so resuming after a
+    // gap does not click.
+    t=now+0.09;
+    const fade=Math.min(32,pcm.length);for(let i=0;i<fade;i++)pcm[i]*=i/fade;
   }
   // Never drop scheduled buffers to resync (Andrew, Dec 11-12, 2026): the
   // old >3s drift drop truncated persona lines, then caller/voicemail
@@ -1352,7 +1393,7 @@ window.addEventListener('keydown',e=>{
   if(active){
     if(/^[0-9*#]$/.test(key)){
       e.preventDefault();
-      void action(async()=>{await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digit:key})});message('Sent tone: '+key+' — AI paused, you have control');});
+      void sendDtmfDigits(key);
     }
   }else{
     if(key==='1'){
@@ -1951,17 +1992,35 @@ $('#stop').onclick=()=>action(async()=>{
   message(d.error||(hadCall?'Call ended. Ready for the next call.':'No active call.'));
 });
 
+function showOptimisticDtmf(digit){
+  return appendTranscript({role:'system',kind:'dtmf-optimistic',text:`[Tone: ${digit}]`});
+}
+// Immediate feedback on the press itself (Andrew, Dec 19, 2026): the
+// optimistic [Tone: n] transcript line and status appear before the
+// request, not after the server's per-digit send delay. The saved line
+// dedupes against the optimistic one; a failed send removes it.
+async function sendDtmfDigits(digits){
+  const clean=String(digits||'').split('').filter(d=>/^[0-9*#]$/.test(d)).join('');
+  if(!clean||!active)return false;
+  const pending=clean.split('').map(showOptimisticDtmf);
+  message(`Sending tone${clean.length>1?'s':''}: ${clean} — AI paused, you have control`);
+  try{
+    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digits:clean})});
+  }catch(e){
+    for(const el of pending)el?.remove();
+    message(e.message||'Failed to send tones',true);
+    return false;
+  }
+  message(`Sent tone${clean.length>1?'s':''}: ${clean} — AI paused, you have control`);
+  return true;
+}
 async function sendPinDigits(){
   const input=$('#dtmf-input');
   if(!input)return;
   const val=String(input.value||'').trim();
   if(!val){message('Enter PIN or digits first (e.g. 1, 5, #).',true);return;}
   if(!active){message('No active call to send tones to.',true);return;}
-  try{
-    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digits:val})});
-    message(`Sent tones: ${val} — AI paused, you have control`);
-    input.value='';
-  }catch(e){message(e.message||'Failed to send tones',true);}
+  if(await sendDtmfDigits(val))input.value='';
 }
 if($('#send-dtmf'))$('#send-dtmf').onclick=()=>void sendPinDigits();
 if($('#dtmf-input'))$('#dtmf-input').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();void sendPinDigits();}};
@@ -1972,11 +2031,14 @@ function playLocalDtmf(digit){
   if(!freqs)return;
   try{
     const now=audioContext.currentTime,g=audioContext.createGain();
-    g.gain.setValueAtTime(.06,now);g.gain.setValueAtTime(0,now+.12);
+    // Short local key beep with a click-free envelope (was an abrupt
+    // 120ms square-edged cut at full gain).
+    g.gain.setValueAtTime(0,now);g.gain.linearRampToValueAtTime(.05,now+.008);
+    g.gain.setValueAtTime(.05,now+.07);g.gain.linearRampToValueAtTime(0,now+.095);
     g.connect(monitorGain||audioContext.destination);
     for(const f of freqs){
       const osc=audioContext.createOscillator();osc.frequency.value=f;osc.connect(g);
-      osc.start(now);osc.stop(now+.12);osc.onended=()=>osc.disconnect();
+      osc.start(now);osc.stop(now+.1);osc.onended=()=>osc.disconnect();
     }
   }catch{}
 }
@@ -1990,10 +2052,7 @@ $('#dial-keypad')?.addEventListener('click',e=>{
   btn.classList.add('keypad-active');
   setTimeout(()=>btn.classList.remove('keypad-active'),150);
   if(!active){playLocalDtmf(key);message('No active call to send tones to.',true);return;}
-  void action(async()=>{
-    await api('/api/call/control',{method:'POST',body:JSON.stringify({id:active,action:'dtmf',digit:key})});
-    message('Sent tone: '+key+' — AI paused, you have control');
-  });
+  void sendDtmfDigits(key);
 });
 
 if($('#play-default-voice'))$('#play-default-voice').onclick=()=>action(async()=>{

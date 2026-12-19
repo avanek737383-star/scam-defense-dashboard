@@ -528,13 +528,21 @@ const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'h
    }finally{if(pendingDial===requestId)pendingDial=null;}
  }
  if(req.method==='POST'&&url.pathname==='/api/call/control'){const b=await parse(req),c=calls.get(b.id);if(!c||c.ended)return json(res,404,{error:'No active call'});if(b.action==='end'){if(c.duoPartnerId){const partner=calls.get(c.duoPartnerId);if(partner&&!partner.ended)void endCall(partner,'Call ended by operator');}await endCall(c);}else if(c.voice){if(b.action==='dtmf'&&(b.digit||b.digits)){
+    const digits=String(b.digits||b.digit).split('').filter(d=>/^[0-9*#]$/.test(d)).join('');
+    if(!digits)return json(res,400,{error:'No valid tone digits'});
     // An operator sending tones or a PIN is taking the wheel: pause the AI so
     // it cannot talk over the menu, leave a voicemail, or hang up mid-navigation.
     c.operatorControl=true;if(c.voicemailActive){c.operatorTakeover=true;broadcast(c.id,{type:'status',status:'Tone sent - voicemail watch still armed; a beep will still trigger the message'});}
     if(c.voice.mode==='ai')c.voice.setMode('paused');
-    broadcast(c.id,{type:'status',status:'Operator control: AI paused — your tones are in charge (Resume AI hands it back)'});
+    // Broadcast BEFORE the tones go out (Andrew, Dec 19, 2026: # gave no live
+    // output): every monitor sees the press immediately instead of after the
+    // per-digit send delay. The [Tone: n] transcript line itself is still
+    // emitted by the voice session after transmission, so the saved record
+    // stays proof of sending; the pressing client shows an optimistic line
+    // instantly and dedupes it against that saved line.
+    broadcast(c.id,{type:'status',status:`Operator control: sending tone${digits.length>1?'s':''} ${digits} — AI paused, your tones are in charge (Resume AI hands it back)`});
     audit('OPERATOR_DTMF_CONTROL','Operator sent tones; AI paused');
-    const digits=String(b.digits||b.digit);for(const d of digits){if(/^[0-9*#]$/.test(d))await c.voice.sendDtmf(d);}
+    for(const d of digits)await c.voice.sendDtmf(d);
    }else if(b.action==='speak'||b.action==='default-voice'){c.voicemailActive=false;c.cancelVoicemail?.();const msg=getCallbackMessage(c.profile);broadcast(c.id,{type:'status',status:'Speaking callback message…'});audit('OPERATOR_SPEAK_CALLBACK',msg);await c.voice.speakDirect(msg);}else if(b.action==='cancel-voicemail'){c.directVoicemail=false;c.voicemailActive=false;c.cancelVoicemail?.();c.voice.setMode('ai');broadcast(c.id,{type:'status',status:'Voicemail mode canceled — switched to live AI conversation'});audit('OPERATOR_CANCEL_VOICEMAIL');c.voice.startGreeting(c.profile?.greeting||getRandomGreeting(),400);}else{if(b.action==='resume')c.operatorControl=false;if(b.action==='takeover')c.operatorControl=true;c.voice.setMode(b.action==='takeover'?'human':b.action==='resume'?'ai':'paused');}}else return json(res,409,{error:'Audio stream is not connected yet'});return json(res,200,{ok:true});}
  if(req.method==='POST'&&['/api/hangup','/api/emergency-stop'].includes(url.pathname)){
    if(hangupInProgress)return json(res,409,{error:'Call hangup is already in progress.'});

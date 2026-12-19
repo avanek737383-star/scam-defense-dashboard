@@ -64,7 +64,13 @@ const speechCache=new Map();
 const dtmfFreqs={'1':[697,1209],'2':[697,1336],'3':[697,1477],'4':[770,1209],'5':[770,1336],'6':[770,1477],'7':[852,1209],'8':[852,1336],'9':[852,1477],'*':[941,1209],'0':[941,1336],'#':[941,1477]};
 const digitWords={'0':'0','zero':'0','1':'1','one':'1','2':'2','two':'2','3':'3','three':'3','4':'4','four':'4','5':'5','five':'5','6':'6','six':'6','7':'7','seven':'7','8':'8','eight':'8','9':'9','nine':'9','*':'*','star':'*','#':'#','pound':'#'};
 
-export function dtmfTone(digit,durationMs=250){const freqs=dtmfFreqs[digit];if(!freqs)return null;const samples=Math.floor(durationMs*8);const pcm=new Int16Array(samples);for(let i=0;i<samples;i++){const t=i/8000;pcm[i]=(Math.sin(2*Math.PI*freqs[0]*t)+Math.sin(2*Math.PI*freqs[1]*t))*0.45*32767;}return encodeMuLaw(pcm);}
+// Andrew live test, Dec 19, 2026: a pressed # sounded slow/drawn and very
+// crackly in the monitor. The old tone was 250ms at 0.45 per sine (0.90
+// full-scale peak, hard-clipped by the monitor gain) with an abrupt end.
+// 140ms is a normal keypad tone (IVRs/Google Voice register it easily),
+// 0.30 per sine peaks at 0.60, and 6ms fades remove the start/end click.
+export const DTMF_TONE_MS=140;
+export function dtmfTone(digit,durationMs=DTMF_TONE_MS){const freqs=dtmfFreqs[digit];if(!freqs)return null;const samples=Math.floor(durationMs*8);const pcm=new Int16Array(samples);const fade=Math.min(48,Math.floor(samples/2));for(let i=0;i<samples;i++){const t=i/8000;const env=fade&&i<fade?i/fade:fade&&i>=samples-fade?(samples-1-i)/fade:1;pcm[i]=(Math.sin(2*Math.PI*freqs[0]*t)+Math.sin(2*Math.PI*freqs[1]*t))*0.30*env*32767;}return encodeMuLaw(pcm);}
 export function detectIvrMenu(text){
   if(!text)return null;
   // A language choice outranks every other menu option: when a menu offers
