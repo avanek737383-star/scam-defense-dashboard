@@ -1,12 +1,12 @@
-import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText } from './audio.mjs';
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText, isVoicemailRetryPrompt } from './audio.mjs';
 
 // Answer wait (Andrew, Dec 14, 2026): persona does not speak on answer.
 // Listen first so the scammer (or voicemail greeting/beep) speaks first;
 // greeting only fires into sustained silence after this window.
 export const ANSWER_WAIT_MS=6000;
 export class VoiceSession {
-  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
-    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,profile,stt,llm,tts});
+  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,greetingQuietMs=2500,postBeepSpeakMs=6000,postBeepQuietMs=700,partialVoicemailHangupMs=32000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
+    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,greetingQuietMs,postBeepSpeakMs,postBeepQuietMs,partialVoicemailHangupMs,profile,stt,llm,tts});
     this.detector=new EndpointDetector({silenceMs});this.baseSilenceMs=silenceMs;
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
@@ -14,6 +14,7 @@ export class VoiceSession {
     this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
     this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.lastFarAudioAt=0;this.playFinal=false;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.overlapHeldMs=0;this.overlapHeldEpisodes=0;this.playOverlapNoted=false;this.busyOverlapNoted=false;
+    this.farSoundMs=0;this.lastFarSoundAt=0;this.greetingDeferNoted=false;this.voicemailWatchdogTimer=null;this.partialVoicemailTimer=null;this.beepWatchdogArmed=false;this.voicemailHangupFired=false;this.finalMessageStarted=false;
     this.armSilenceFallback();
   }
   emit(type,data={}) { if(type==='transcript'&&data.role==='caller')this.callerTurns++; this.broadcast({type,...data}); }
@@ -77,6 +78,12 @@ export class VoiceSession {
       if(Date.now()-this.connectedAt<30000){this.silenceFallbackTimer=setTimeout(()=>this.checkSilenceFallback(),1200);this.silenceFallbackTimer.unref?.();}
       return;
     }
+    // Undetected far-side sound (Walter, Dec 19, 2026): a quiet mailbox
+    // prompt can sit below the speech threshold and never transcribe.
+    // Silence after it is not proof of a live answer, and speaking into
+    // the prompt tail helps nobody: keep listening until it has been
+    // quiet for a real gap (beep/classification usually lands first).
+    if(this.farSoundMs>=300&&Date.now()-this.lastFarSoundAt<this.greetingQuietMs&&Date.now()-this.connectedAt<30000){this.silenceFallbackTimer=setTimeout(()=>this.checkSilenceFallback(),500);this.silenceFallbackTimer.unref?.();return;}
     this.silenceFallbackFired=true;
     if(this.isSilentAnswer()){
       // Answered into digital silence (Margaret/Harold, Dec 14, 2026): no
@@ -98,20 +105,38 @@ export class VoiceSession {
   isSilentAnswer(){
     return !this.conversed&&this.callerTurns===0&&!this.everVoiced&&!this.beepLatched&&this.maxFarEnergy<250&&this.history.some(m=>m.role==='assistant');
   }
-  startGreeting(text=GREETING,delayMs=ANSWER_WAIT_MS) {
+  startGreeting(text=GREETING,delayMs=ANSWER_WAIT_MS,listenFirst=delayMs>=ANSWER_WAIT_MS) {
     if(delayMs>=ANSWER_WAIT_MS)this.emit('status',{status:'Answered — listening first, letting them speak…'});
     clearTimeout(this.greetingTimer);
     this.resumeCallerSilence();
     this.greetingTimer=setTimeout(()=>{
       if(this.closed||this.mode!=='ai'||this.heardSpeech||this.history.length||this.beepLatched||this.beepVoicemailFired)return;
+      // Quiet prompt guard (Walter, Dec 19, 2026): the greeting fired
+      // into mere transcript silence while a mailbox prompt was sounding
+      // below the speech/recognition thresholds, so Walter talked over
+      // it. Any sustained far-side sound that has not become a caller
+      // turn defers the greeting until a genuine quiet gap; a prompt,
+      // its beep, or the silence fallback then owns the call instead.
+      if(this.farSoundMs>=300&&Date.now()-this.lastFarSoundAt<this.greetingQuietMs){
+        if(Date.now()-this.connectedAt<20000){
+          if(!this.greetingDeferNoted){this.greetingDeferNoted=true;this.emit('status',{status:'Far-side sound heard but no clear speech yet; still listening instead of greeting over it…'});}
+          this.startGreeting(text,1200,listenFirst);return;
+        }
+        if(listenFirst){
+          this.enterVoicemailCapture();
+          this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Far-side sound was heard but no speech was recognized, so this is treated as a suspected mailbox instead of greeting over it.'});
+          void Promise.resolve().then(()=>this.onVoicemail('Far-side sound heard but no speech was recognized',{requireBeep:false})).catch(this.onError);
+          return;
+        }
+      }
       // A fast carrier announcement (e.g. "mailbox is full") may already be
       // mid-transcription: never greet over it. Wait for the first turn to be
       // classified before speaking (hard cap so we never sit silent forever).
-      if(this.everVoiced&&!this.firstTurnResolved&&(this.detector.talking||this.pending||this.pendingQueue.length||this.busy)&&Date.now()-this.firstVoiceAt<(this.detector.talking?30000:12000)){this.startGreeting(text,1200);return;}
+      if(this.everVoiced&&!this.firstTurnResolved&&(this.detector.talking||this.pending||this.pendingQueue.length||this.busy)&&Date.now()-this.firstVoiceAt<(this.detector.talking?30000:12000)){this.startGreeting(text,1200,listenFirst);return;}
       // Ringback/dial tones in the last moments mean the line has not really
       // been answered yet; greet into a live line, not into tones.
-      if(this.lastToneAt&&Date.now()-this.lastToneAt<2500){this.startGreeting(text,1200);return;}
-      if(this.detector.talking||this.busy||this.playing||this.voiceFrames>=2){this.startGreeting(text,1200);return;}
+      if(this.lastToneAt&&Date.now()-this.lastToneAt<2500){this.startGreeting(text,1200,listenFirst);return;}
+      if(this.detector.talking||this.busy||this.playing||this.voiceFrames>=2){this.startGreeting(text,1200,listenFirst);return;}
       void this.greet(text);
     },delayMs);
     this.greetingTimer.unref?.();
@@ -119,13 +144,14 @@ export class VoiceSession {
   interrupt() {
     const wasPlaying=this.playing,playDur=Date.now()-(this.playStartTime||0);
     this.cancelIdle();this.pauseCallerSilence();this.epoch++;this.controller?.abort();this.mark=null;clearTimeout(this.playbackTimer);
+    if(this.playFinal||this.finishing)this.finalMessageStarted=false; // operator interrupted the final message: a later forced callback may speak again
     this.send({event:'clear'});this.playing=false;this.playStartTime=0;this.playBargeFrames=0;this.playOverlapNoted=false;this.frames=0;
     if(wasPlaying&&playDur<2000&&this.history.at(-1)?.role==='assistant')this.history.pop();
     this.emit('clear');if(!this.closed)this.emit('status',{status:'Listening'});
   }
   setMode(mode) {
     if(!['ai','paused','human'].includes(mode))throw new Error('Invalid mode');
-    clearTimeout(this.greetingTimer);this.interrupt();this.mode=mode;this.voicemailCapture=false;this.detector.maxMs=12000;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
+    clearTimeout(this.greetingTimer);if(mode!=='paused')this.cancelVoicemailTimers();this.interrupt();this.mode=mode;this.voicemailCapture=false;this.detector.maxMs=12000;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
     if(mode==='ai')this.armIdle();else this.resetCallerSilence();
   }
   // Voicemail capture (Andrew, Dec 11, 2026): classifying the greeting used
@@ -142,11 +168,74 @@ export class VoiceSession {
     this.mode='paused';this.voicemailCapture=true;this.captureBeepFlushed=false;
     this.detector.maxMs=4500;this.detector.silenceMs=500; // greeting segments endpoint fast so later lines (mailbox full) caption before carrier hangup
     this.emit('mode',{mode:'paused'});
+    this.armPartialVoicemailHangup();
+    if(this.beepLatched)this.armPostBeepWatchdog();
     if(this.pendingQueue.length||this.pending)void this.drain();
   }
   stopVoicemailCapture(){
     this.voicemailCapture=false;this.detector.maxMs=12000;this.detector.silenceMs=this.baseSilenceMs;
     this.pending=null;this.pendingQueue=[];this.detector.reset();
+  }
+  cancelVoicemailTimers(){
+    clearTimeout(this.voicemailWatchdogTimer);this.voicemailWatchdogTimer=null;
+    clearTimeout(this.partialVoicemailTimer);this.partialVoicemailTimer=null;
+    this.beepWatchdogArmed=false;
+  }
+  // Partial voicemail (Walter, Dec 19, 2026): capture/beep fired, the
+  // message never started, and the session sat through mailbox options
+  // until the operator hung up. A mailbox that never reaches a spoken
+  // message is hung up on, not handed back to live conversation.
+  fireVoicemailHangup(text){
+    if(this.closed||this.voicemailHangupFired||this.finalMessageStarted||this.conversed)return;
+    this.voicemailHangupFired=true;this.cancelVoicemailTimers();
+    this.emit('transcript',{role:'system',kind:'voicemail-system',text});
+    this.emit('status',{status:'Voicemail message window passed; hanging up'});
+    void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
+  }
+  armPartialVoicemailHangup(extend=false){
+    if(this.closed||this.finalMessageStarted||this.voicemailHangupFired||!this.partialVoicemailHangupMs||this.partialVoicemailHangupMs<=0)return;
+    if(this.partialVoicemailTimer&&!extend)return;
+    clearTimeout(this.partialVoicemailTimer);
+    this.partialVoicemailTimer=setTimeout(()=>{
+      this.partialVoicemailTimer=null;
+      if(this.closed||this.finalMessageStarted||this.conversed||this.mode==='ai'||this.mode==='human')return;
+      // A beep watchdog still inside its speak window gets to finish.
+      if(this.beepWatchdogArmed&&this.lastBeepAt&&Date.now()-this.lastBeepAt<this.postBeepSpeakMs+10000){this.armPartialVoicemailHangup(true);return;}
+      this.fireVoicemailHangup('Voicemail prompt never reached a spoken message; hanging up instead of sitting in the mailbox menu.');
+    },this.partialVoicemailHangupMs);
+    this.partialVoicemailTimer.unref?.();
+  }
+  armPostBeepWatchdog(){
+    if(this.closed||this.finalMessageStarted||this.beepWatchdogArmed||this.conversed)return;
+    this.beepWatchdogArmed=true;this.armPartialVoicemailHangup();
+    clearTimeout(this.voicemailWatchdogTimer);
+    this.voicemailWatchdogTimer=setTimeout(()=>{this.voicemailWatchdogTimer=null;void this.speakVoicemailAfterBeep();},this.postBeepSpeakMs);
+    this.voicemailWatchdogTimer.unref?.();
+  }
+  // After a genuine beep the mailbox is recording for a limited window.
+  // The server gate normally speaks the message, but on Dec 19 it never
+  // opened and the recording timed out into mailbox options. If no final
+  // message has started by the watchdog deadline, speak it here (the
+  // final-message guard in speak() prevents a double message if the
+  // server path lands at the same moment), then hang up via onGoodbye.
+  async speakVoicemailAfterBeep(){
+    const deadline=Date.now()+10000;
+    while(!this.closed&&!this.finalMessageStarted&&!this.conversed&&this.mode!=='human'){
+      const quietFor=Date.now()-Math.max(this.lastFarAudioAt||0,this.lastBeepAt||0,this.lastToneAt||0);
+      if(quietFor>=this.postBeepQuietMs)break;
+      if(Date.now()>=deadline){this.fireVoicemailHangup('Mailbox options or prompt speech followed the beep and no message could be left; hanging up.');return;}
+      await new Promise(r=>setTimeout(r,150));
+    }
+    if(this.closed||this.finalMessageStarted||this.conversed||this.mode==='human')return;
+    const message=this.profile?.voicemailMessage||this.profile?.callbackMessage||`Hello, this is ${this.profile?.name||'Arthur'} calling back about ${this.profile?.purpose||'the message I received'}. Please call me back. Thank you.`;
+    this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Mailbox is recording and no message had started, so leaving the message now.'});
+    this.emit('status',{status:'Leaving the voicemail message after the beep'});
+    try{
+      const preparedAudio=await this.tts(message,{voice:this.profile?.voice,rate:this.profile?.rate||148});
+      if(this.closed||this.finalMessageStarted||this.conversed||this.mode==='human')return;
+      const sent=await this.speak(message,this.epoch,undefined,{allowPaused:true,final:true,preparedAudio,kind:'voicemail-message'});
+      if(!sent&&!this.finalMessageStarted)this.fireVoicemailHangup('Voicemail message could not be played after the beep; hanging up.');
+    }catch(e){if(e.name!=='AbortError')this.onError(e);this.fireVoicemailHangup('Voicemail message could not be prepared after the beep; hanging up.');}
   }
   async greet(text=GREETING,{followup=false}={}) {
     if(this.closed||this.mode!=='ai'||this.busy||this.playing||this.detector.talking||this.frames>0||(!followup&&(this.heardSpeech||this.history.length)))return;
@@ -237,17 +326,18 @@ export class VoiceSession {
     this.emit('transcript',{role:'system',kind:'voicemail-system',text:'Voicemail beep heard after the greeting prompt. This is a mailbox, not a live conversation — leaving the message after the beep.'});
     this.emit('status',{status:'Voicemail beep detected; leaving a message after the beep'});
     void Promise.resolve().then(()=>this.onVoicemail('Voicemail beep detected',{requireBeep:true})).catch(this.onError);
+    this.armPostBeepWatchdog();
   }
   receive(bytes) {
     if(this.closed)return;
     this.emit('audio',{track:'caller',payload:bytes.toString('base64')});
-    {const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;if(Math.sqrt(sum/Math.max(1,pcm.length))>=650)this.lastFarAudioAt=Date.now();}
+    {const pcm=decodeMuLaw(bytes);let sum=0;for(const sample of pcm)sum+=sample*sample;const rms=Math.sqrt(sum/Math.max(1,pcm.length));if(rms>=650)this.lastFarAudioAt=Date.now();if(rms>=300){this.farSoundMs+=bytes.length/8;this.lastFarSoundAt=Date.now();}}
     if(this.voicemailCapture&&!this.finishing){
       if(detectBeep(bytes)){
         this.beepHeardMs+=bytes.length/8;this.lastBeepAt=Date.now();
         if(this.beepHeardMs>=160)this.beepLatched=true;
         // Flush the greeting tail ahead of the beep so it transcribes too.
-        if(this.beepLatched&&!this.captureBeepFlushed){this.captureBeepFlushed=true;const tail=this.detector.flush();if(tail){this.pendingQueue.push(tail);void this.drain();}}
+        if(this.beepLatched&&!this.captureBeepFlushed){this.captureBeepFlushed=true;this.armPostBeepWatchdog();const tail=this.detector.flush();if(tail){this.pendingQueue.push(tail);void this.drain();}}
         return;
       }
       if(Date.now()-this.lastBeepAt>300){this.beepHeardMs=0;this.captureBeepFlushed=false;}
@@ -307,7 +397,7 @@ export class VoiceSession {
       // audio (greeting tail, goodbye, tones): let it finish (Dec 15, 2026).
       if(this.playFinal)return;
       const elapsed=Date.now()-this.playStartTime;
-      const isVoiceEnergy=energy>=1350;
+      const isVoiceEnergy=energy>=(this.playKind==='greeting'?1000:1350);
       // Barge-in rudeness (Andrew, Dec 15, 2026): an impatient live caller
       // talked over the persona, the persona yielded, then sat through
       // endpointing + recognition + generation all over again while the
@@ -397,6 +487,15 @@ export class VoiceSession {
         // capture text so a split announcement still counts.
         this.captureText=[this.captureText,displayText].filter(Boolean).join(' ');
         if(!this.conversed&&isFullMailboxText(this.captureText)&&!this.finalFlushSilent)void Promise.resolve().then(()=>this.onVoicemail(this.captureText,{requireBeep:true})).catch(this.onError);
+        // Mailbox options mean recording has already stopped (Walter,
+        // Dec 19, 2026): speaking now records nothing, and sitting
+        // through the menu only wastes the line. Hang up; if a message
+        // was left, hanging up is also what sends it.
+        if(!this.conversed&&!this.finalFlush&&/\bto replay your message\b|\bto continue recording\b|\bdelete and re-?record\b|\bfor delivery options\b|\bto send this message now\b/i.test(displayText)){
+          this.fireVoicemailHangup('Mailbox options heard; the recording window has passed, so hanging up instead of sitting in the menu.');
+          return;
+        }
+        if(!this.conversed&&isVoicemailRetryPrompt(displayText))this.armPartialVoicemailHangup(true);
         return;
       }
       const durationMs=Math.round(input.length/8);
@@ -507,9 +606,11 @@ export class VoiceSession {
     }
   }
   async speak(text,epoch=this.epoch,signal,{remember=true,interim=false,final=false,allowPaused=false,preparedAudio,canPlay=()=>true,rate,ttsText,greeting=false,kind}={}) {
+    if(final&&this.finalMessageStarted)return false; // one final message only: server gate and beep watchdog must not double-speak
     const rateToUse = rate || this.profile?.rate || 148;
     let audio=preparedAudio||await this.tts(ttsText||text,{signal,voice:this.profile?.voice,rate:rateToUse});
     if(this.closed||signal?.aborted||epoch!==this.epoch||(this.mode!=='ai'&&!(allowPaused&&this.mode==='paused'))||!canPlay())return false;
+    if(final){if(this.finalMessageStarted)return false;this.finalMessageStarted=true;this.cancelVoicemailTimers();}
     this.cancelIdle();this.pauseCallerSilence();
     if(interim)audio=encodeMuLaw(decodeMuLaw(audio).map(v=>v*.6));
     if(remember)this.history.push({role:'assistant',content:text});this.history=this.history.slice(-12);
@@ -534,7 +635,7 @@ export class VoiceSession {
       this.onError(new Error('Carrier did not acknowledge speech playback'));
       if(final){this.mark=null;this.mode='paused';void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);}
       else{this.interrupt();if(this.conversed)this.detector.reset();this.armIdle();}
-    },Math.ceil(audio.length/8)+15000);
+    },Math.ceil(audio.length/8)+(final?5000:15000));
     this.playbackTimer.unref?.();
     return true;
   }
@@ -547,6 +648,7 @@ export class VoiceSession {
     this.emit('transcript_end',{role:'ai'});
     this.emit('playback',{status:'completed'});
     if(this.finishing){
+      this.cancelVoicemailTimers();
       this.mode='paused';this.pending=null;this.emit('status',{status:'Message finished; ending call'});
       void Promise.resolve().then(()=>this.onGoodbye()).catch(this.onError);
     }else{
@@ -587,7 +689,7 @@ export class VoiceSession {
   }
   close() {
     if(this.closed)return;
-    this.closed=true;clearTimeout(this.greetingTimer);clearTimeout(this.silenceFallbackTimer);this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);
+    this.closed=true;clearTimeout(this.greetingTimer);clearTimeout(this.silenceFallbackTimer);this.cancelVoicemailTimers();this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);
     // A finished utterance may still have a short browser playout tail. Only
     // cancel active speech/generation, and never clear twice on socket closure.
     if(this.playing||this.busy)this.interrupt();else{this.epoch++;this.controller?.abort();}

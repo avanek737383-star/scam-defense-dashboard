@@ -486,3 +486,91 @@ test('voicemail capture captions repeat prompts while the beep wait is pending (
   assert.match(rows[2].text,/not recognized/);
   v.close();
 });
+
+test('greeting waits instead of speaking over a quiet undetected prompt (Walter, Dec 19)',async()=>{
+  const events=[],sent=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},greetingQuietMs:80,silenceFallbackMs:0,tts:async()=>spoken});
+  // Quiet prompt: RMS ~600, below the 900 speech threshold, so it never
+  // endpoints or transcribes -- transcript silence, not line silence.
+  const quietPrompt=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*850));
+  v.startGreeting('Hello from Walter',10);
+  for(let i=0;i<30;i++)v.receive(quietPrompt); // 600ms of prompt sound
+  await new Promise(r=>setTimeout(r,60));
+  assert.ok(!events.some(e=>e.type==='transcript'&&e.role==='ai'),'greeting must not talk over the quiet prompt');
+  assert.ok(events.some(e=>e.type==='status'&&/still listening instead of greeting over it/.test(e.status)));
+  // Once the far side has been genuinely quiet, the greeting may go.
+  await new Promise(r=>setTimeout(r,1600));
+  assert.ok(events.some(e=>e.type==='transcript'&&e.text==='Hello from Walter'),'greeting fires after a real quiet gap');
+  v.close();
+});
+
+test('beep watchdog speaks the voicemail message when the server gate stalls, then hangs up (Walter, Dec 19)',async()=>{
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*7000));
+  const events=[],sent=[];let voicemailCalls=0,goodbyes=0;
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},
+    profile:{name:'Walter',voicemailMessage:'Hello, this is Walter calling back. Please call me back. Thank you.'},
+    // Server gate that never opens: the Dec 19 failure shape.
+    onVoicemail:()=>{voicemailCalls++;return new Promise(()=>{});},
+    onGoodbye:()=>goodbyes++,
+    postBeepSpeakMs:30,postBeepQuietMs:20,partialVoicemailHangupMs:5000,silenceFallbackMs:0,
+    tts:async()=>spoken});
+  for(let i=0;i<12;i++)v.receive(beep); // sustained beep latches and fires
+  await tick();
+  assert.equal(voicemailCalls,1);
+  await new Promise(r=>setTimeout(r,150));
+  const messages=events.filter(e=>e.type==='transcript'&&e.role==='ai'&&/calling back/.test(e.text));
+  assert.equal(messages.length,1,'message is actually spoken after the beep');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='system'&&/no message had started/.test(e.text)));
+  assert.ok(v.playing&&v.finishing,'message plays as the final message');
+  v.markPlayed(v.mark);await tick();
+  assert.equal(goodbyes,1,'auto-hangup after the message');
+  v.close();
+});
+
+test('beep watchdog stands down when the server speaks first; final message never doubles',async()=>{
+  const beep=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(2*Math.PI*1000*i/8000)*7000));
+  const events=[];let v;
+  v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},
+    profile:{name:'Walter',voicemailMessage:'Hello, this is Walter calling back. Thank you.'},
+    onVoicemail:async()=>{await v.speak('Hello, this is Walter calling back. Thank you.',v.epoch,undefined,{allowPaused:true,final:true,preparedAudio:spoken,kind:'voicemail-message'});},
+    postBeepSpeakMs:30,postBeepQuietMs:0,partialVoicemailHangupMs:5000,silenceFallbackMs:0,
+    tts:async()=>spoken});
+  for(let i=0;i<12;i++)v.receive(beep);
+  await new Promise(r=>setTimeout(r,150));
+  assert.equal(events.filter(e=>e.type==='transcript'&&e.role==='ai').length,1,'exactly one final message');
+  assert.equal(await v.speak('Again.',v.epoch,undefined,{allowPaused:true,final:true,preparedAudio:spoken}),false,'second final message refused');
+  v.close();
+});
+
+test('mailbox options in capture hang up instead of sitting in the menu (Walter, Dec 19)',async()=>{
+  const events=[];let goodbyes=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onGoodbye:()=>goodbyes++,
+    partialVoicemailHangupMs:5000,silenceFallbackMs:0,
+    stt:async()=>'To replay your message, press 1. To continue recording, press 2.',
+    llm:async()=>{throw Error('Must not converse with voicemail');},tts:async()=>spoken});
+  v.enterVoicemailCapture();
+  v.pendingQueue.push(spoken);
+  await v.drain();await tick();
+  assert.equal(goodbyes,1,'options prompt auto-hangs up');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='system'&&/Mailbox options heard/.test(e.text)));
+  v.close();
+});
+
+test('partial voicemail with no beep or message hangs up; operator resume cancels it',async()=>{
+  let goodbyes=0;const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},onGoodbye:()=>goodbyes++,
+    partialVoicemailHangupMs:40,silenceFallbackMs:0,tts:async()=>spoken});
+  v.enterVoicemailCapture();
+  await new Promise(r=>setTimeout(r,100));
+  assert.equal(goodbyes,1,'partial voicemail does not sit forever');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='system'&&/never reached a spoken message/.test(e.text)));
+  v.close();
+  let goodbyes2=0;
+  const v2=new VoiceSession({send:()=>{},broadcast:()=>{},onError:()=>{},onGoodbye:()=>goodbyes2++,
+    partialVoicemailHangupMs:40,silenceFallbackMs:0,tts:async()=>spoken});
+  v2.enterVoicemailCapture();
+  v2.setMode('ai'); // operator cancel-voicemail / takeover path
+  await new Promise(r=>setTimeout(r,100));
+  assert.equal(goodbyes2,0,'operator resume cancels the partial-voicemail hangup');
+  v2.close();
+});
