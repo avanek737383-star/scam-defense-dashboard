@@ -197,6 +197,7 @@ function updateQueueUI(queueData){
   }
 }
 
+if(window.self!==window.top)document.documentElement.classList.add("framed");
 const callViews=new Map(),endedCallIds=new Set();
 try{const storedSound=localStorage.getItem('scam-monitor-sound');audioEnabled=storedSound?storedSound==='on':window.matchMedia('(hover: hover) and (pointer: fine)').matches;}catch{}
 
@@ -497,6 +498,15 @@ function renderCaseCallPanel(){
     if(sp){sp.textContent='No calls yet';sp.className='pill slate';sp.hidden=false;}
   }
 }
+
+function updateCallControls(){
+  const live=Boolean(active&&!endedCallIds.has(active));
+  for(const sel of ["#stop","#play-default-voice","#send-dtmf"]){const el=$(sel);if(el)el.disabled=!live;}
+  const input=$("#dtmf-input");if(input)input.disabled=!live;
+  document.querySelectorAll(".keypad-key").forEach(b=>{b.disabled=!live;});
+  document.body.classList.toggle("call-live",live);
+  document.body.classList.toggle("call-ended",!live);
+}
 function showCallState(c){
   const previous=callViews.get(c.id);
   if(previous&&Number(c.revision||0)<Number(previous.revision||0))return;
@@ -548,6 +558,7 @@ function showCallState(c){
   }else if(next.phone){
     updateActiveCaseBar({id:next.id,phone:next.phone,label:next.label||''});
   }
+  updateCallControls();
   updateAudioHealth();
   updateQueueUI();
   updateDuoUI();

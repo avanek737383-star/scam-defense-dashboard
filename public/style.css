@@ -380,3 +380,8 @@ input:not([type=checkbox]),textarea{padding:14px;min-height:48px}
   .pill-sleep{background:#e8ebe6;color:#3f4a42;border-color:#c9d1c6}
   .duo-line-btn.active{color:#fff}
 }
+
+/* Dec 19, 2026 hub integration: ended-call controls + framed header clearance */
+html.framed body{padding-top:84px}
+button:disabled{opacity:.45;cursor:not-allowed}
+body.call-ended .dial-keypad{opacity:.55}
