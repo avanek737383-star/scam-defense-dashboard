@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { normalizePhoneNumber } from './audio.mjs';
 import { contextError } from './call-profile.mjs';
+import { modelChat } from './model.mjs';
 
 const execFileAsync = promisify(execFile);
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
@@ -165,42 +166,22 @@ export function extractTitleAndBody(lines) {
   return { title, body };
 }
 
-export async function generateDescriptionFromTitle(title, { request = fetch, fmBaseUrl = process.env.APPLE_FM_BASE_URL || 'http://127.0.0.1:1976/v1' } = {}) {
+export async function generateDescriptionFromTitle(title, { request = fetch } = {}) {
   const cleanTitle = stripUrls(stripPhoneMatches(title)) || stripUrls(title);
   if (!cleanTitle) {
     return 'Reported call number; ask what company, message, or notice they are calling about.';
   }
 
-  // Try local Apple Foundation Model in the background with a short timeout
+  // Try the local persona model (Apple FM on Mac, Llama on Dan) briefly.
   try {
-    const endpoint = String(fmBaseUrl).replace(/\/$/, '') + '/chat/completions';
-    const response = await request(endpoint, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        model: 'system',
-        messages: [
-          {
-            role: 'system',
-            content: 'Write a single short plain-text sentence (under 25 words, no URLs or links, no quotes, and do not use words like scam, scammer, fraud, or fake) describing the call notice or offer from this post title so an older caller knows what to ask about.'
-          },
-          { role: 'user', content: `Post title: ${cleanTitle}` }
-        ],
-        max_tokens: 70,
-        temperature: 0.3,
-        stream: false
-      }),
-      signal: AbortSignal.timeout(3500)
-    });
-    if (response.ok) {
-      const data = await response.json();
-      const candidate = stripUrls(String(data?.choices?.[0]?.message?.content || '').replace(/["`*_#]/g, '').trim()).slice(0, 500);
-      if (candidate && candidate.length >= 8 && !contextError(candidate)) {
-        return candidate;
-      }
-    }
+    const content = await modelChat([
+      { role: 'system', content: 'Write a single short plain-text sentence (under 25 words, no URLs or links, no quotes, and do not use words like scam, scammer, fraud, or fake) describing the call notice or offer from this post title so an older caller knows what to ask about.' },
+      { role: 'user', content: `Post title: ${cleanTitle}` }
+    ], { temperature: 0.3, maxTokens: 70, request, timeoutMs: 8000 });
+    const candidate = stripUrls(String(content || '').replace(/["`*_#]/g, '').trim()).slice(0, 500);
+    if (candidate && candidate.length >= 8 && !contextError(candidate)) return candidate;
   } catch {
-    // Fall back deterministically when local Apple FM service is not running
+    // Fall back deterministically when the local model service is not running
   }
 
   // Deterministic description derived from title
@@ -250,7 +231,30 @@ export async function extractCaseFromOcr(ocrResult, { request = fetch, fmBaseUrl
 
 export async function runImageOcr(imagePath) {
   const helperPath = join(rootDir, 'ocr_helper');
+  // ocr_helper is a macOS Vision binary; on Dan/Linux use tesseract.
   let hasHelper = false;
+  if (process.platform !== 'darwin') {
+    // Dan/Linux tesseract: dark-mode screenshots OCR poorly at native size
+    // ("r/scamnumbers" -> "riscamnumbers"), so also OCR a 4x upscaled
+    // grayscale-inverted copy and merge the lines (Dec 22 2026).
+    const tess = process.env.TESSERACT_CLI || '/usr/bin/tesseract';
+    const read = async (img) => (await execFileAsync(tess, [img, 'stdout', '--psm', '6'], { timeout: 25000, maxBuffer: 2 * 1024 * 1024 })).stdout
+      .split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    const lines = await read(imagePath);
+    try {
+      const { mkdtemp, rm } = await import('node:fs/promises');
+      const { tmpdir } = await import('node:os');
+      const dir = await mkdtemp(join(tmpdir(), 'scam-ocr-'));
+      try {
+        const big = join(dir, 'big.png');
+        await execFileAsync(process.env.FFMPEG_CLI || '/usr/bin/ffmpeg',
+          ['-y', '-v', 'error', '-i', imagePath, '-vf', 'scale=iw*4:ih*4:flags=lanczos,format=gray,negate', big],
+          { timeout: 25000 });
+        for (const line of await read(big)) if (!lines.includes(line)) lines.push(line);
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    } catch {}
+    return { lines, observations: [] };
+  }
   try {
     await access(helperPath);
     hasHelper = true;
@@ -262,7 +266,7 @@ export async function runImageOcr(imagePath) {
   }
 
   // Fallback to tesseract CLI if ocr_helper binary is missing
-  const { stdout } = await execFileAsync(process.env.TESSERACT_CLI || '/opt/homebrew/bin/tesseract', [imagePath, 'stdout'], { timeout: 25000, maxBuffer: 2 * 1024 * 1024 });
+  const { stdout } = await execFileAsync(process.env.TESSERACT_CLI || (process.platform === 'darwin' ? '/opt/homebrew/bin/tesseract' : '/usr/bin/tesseract'), [imagePath, 'stdout'], { timeout: 25000, maxBuffer: 2 * 1024 * 1024 });
   const lines = stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   return { lines, observations: [] };
 }

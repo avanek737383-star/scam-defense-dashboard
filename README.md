@@ -1,8 +1,52 @@
 # Scam Defense Dashboard
 
-A private, supervised phone dashboard with local speech recognition, Apple on-device dialogue, and macOS speech synthesis.
+A private, supervised phone dashboard with local speech recognition, local
+dialogue, and neural speech synthesis.
 
-## Launch
+## Dan deployment (v0.3.0, Dec 22 2026)
+
+The dashboard now runs on Dan (`fedora`, `~/scam-defense-dashboard`) as
+systemd user services with linger — no start/stop controls, and it
+auto-resets after every call ready for the next one.
+
+- Dashboard (tailnet only): `https://fedora.taile72a68.ts.net:8520/`
+  (Tailscale Serve → `127.0.0.1:8520`)
+- Twilio webhook/media (public, signature-required): Tailscale Funnel
+  `https://fedora.taile72a68.ts.net/` → `127.0.0.1:8788`.
+  Outbound callback URLs are set per call from `WEBHOOK_PUBLIC_BASE_URL`;
+  the numbers' inbound Voice webhook points at
+  `https://fedora.taile72a68.ts.net/twilio/voice/incoming`.
+- Persona model: Llama 3.2 3B **Q3_K_M** in local Ollama
+  (`scam-ollama.service`, `127.0.0.1:11434`), full offload on the GTX 1050
+  2 GB. Fit requires `num_ctx=2048`, `num_gpu=99`, **`num_batch=64`** —
+  the default batch makes a ~587 MiB Vulkan compute buffer and the runner
+  aborts. Measured Dec 22 2026 with the real persona prompt: 1,881 MiB
+  VRAM, warm first-token ~0.5 s, total reply 1.8–3.0 s, ~18 tok/s.
+  The model is warmed with the call's persona prompt during dial preflight.
+- FAH yield: call/model activity pauses Dan's Folding@home GPU folding
+  (`fah-gate.mjs`, same pattern as the AI File Indexer); after 5 idle
+  minutes the model unloads and folding resumes. Only folding the gate
+  paused is resumed; a fail-safe timer (`deploy/fah_failsafe.py`) resumes
+  even if the dashboard dies. Shutdown also resumes folding.
+- Speech: Whisper `ggml-small.en` via repo-local static `bin/whisper-cli`
+  (CPU), Edge neural TTS via `tts-venv`, espeak-ng offline fallback,
+  tesseract OCR (upscaled/inverted second pass for dark screenshots).
+- Units: `deploy/scam-defense-dashboard.service`,
+  `deploy/scam-ollama.service`, `deploy/scam-defense-fah-failsafe.*`
+  (installed to `~/.config/systemd/user/`, enabled, linger on).
+- Secrets live only in the mode-600 `.env`; never committed or printed.
+
+### Mac rollback
+
+The Mac copy (`~/Documents/AI Projects/Scam-Defense-Dashboard`, v0.2.1)
+is untouched. To roll back: stop the Dan services
+(`systemctl --user stop scam-defense-dashboard scam-ollama`), point the
+numbers' Twilio Voice webhook back at the Mac funnel
+`…/twilio/voice/incoming`, and launch the Mac dashboard as before.
+The codebase also still supports the Mac directly:
+`PERSONA_BACKEND=apple` with `FAH_GATE` unset.
+
+## Mac launch (rollback / legacy)
 
 Double-click **Scam Defense Dashboard.app** on the Desktop. It opens a Terminal session. Open the local or private dashboard address below in your browser. Keep that Terminal session open while using the system. Press **Control+C** in it to stop the server, end active calls and remove this project's Tailscale routes. Starting the dashboard does not dial automatically.
 

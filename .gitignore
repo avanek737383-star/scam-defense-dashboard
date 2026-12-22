@@ -8,3 +8,6 @@ Login details.txt
 ocr_helper
 .DS_Store
 __pycache__/
+bin/
+models/
+data/fah-gate-state.json

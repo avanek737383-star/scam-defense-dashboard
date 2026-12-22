@@ -1,0 +1,10 @@
+[Unit]
+Description=Resume FAH folding if dashboard idle deadline passed (fail-safe)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=scam-defense-fah-failsafe.service
+
+[Install]
+WantedBy=timers.target

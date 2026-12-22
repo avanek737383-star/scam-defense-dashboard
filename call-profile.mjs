@@ -17,6 +17,10 @@ export const VOICE_PROFILES=[
 ];
 let installed;
 export async function availableVoiceProfiles(){
+  // Dan/Linux (Dec 22 2026): persona voices are Edge neural voices keyed by
+  // these names (espeak-ng is only the offline fallback), so every profile
+  // is available without macOS `say`.
+  if(process.platform!=='darwin')return VOICE_PROFILES;
   if(!installed)installed=run('/usr/bin/say',['-v','?'],{timeout:10000}).then(({stdout})=>{
     const names=stdout.split('\n').map(line=>line.match(/^(.+?)\s+en_(?:US|GB)\s/)?.[1]?.trim()).filter(Boolean);
     const profiles=VOICE_PROFILES.filter(p=>names.some(name=>name===p.voice||name.startsWith(p.voice+' (')));

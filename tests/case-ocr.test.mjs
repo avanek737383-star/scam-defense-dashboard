@@ -104,10 +104,12 @@ test('POST /api/cases/ocr extracts phone, Reddit source, and title-based descrip
 from PIL import Image, ImageDraw, ImageFont
 img = Image.new('RGB', (900, 420), (24, 24, 27))
 d = ImageDraw.Draw(img)
-try:
-    font = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 32)
-except Exception:
-    font = ImageFont.load_default()
+font = ImageFont.load_default()
+for candidate in ('/System/Library/Fonts/Helvetica.ttc', '/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf', '/usr/share/fonts/dejavu/DejaVuSans.ttf'):
+    try:
+        font = ImageFont.truetype(candidate, 32); break
+    except Exception:
+        pass
 d.text((40, 40), 'r/scamnumbers', fill=(255, 120, 60), font=font)
 d.text((40, 110), 'Geek Squad Renewal Scam 888-555-0192', fill=(245, 245, 245), font=font)
 d.text((40, 200), 'Share   Add a comment', fill=(160, 160, 160), font=font)

@@ -5,6 +5,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractQuotedMessages } from './call-profile.mjs';
+import { modelChat } from './model.mjs';
+// Platform defaults (Dan migration, Dec 22 2026): Mac paths stay the darwin
+// defaults; Linux/Dan uses repo-local whisper + system ffmpeg. Env overrides win.
+const IS_MAC = process.platform === 'darwin';
+const REPO_DIR = dirname(fileURLToPath(import.meta.url));
+export const WHISPER_MODEL_PATH = () => process.env.WHISPER_MODEL || (IS_MAC ? '/Users/avanek/.cache/whisper/ggml-small.en.bin' : join(REPO_DIR, 'models', 'ggml-small.en.bin'));
+export const WHISPER_CLI_PATH = () => process.env.WHISPER_CLI || (IS_MAC ? '/opt/homebrew/bin/whisper-cli' : join(REPO_DIR, 'bin', 'whisper-cli'));
+export const FFMPEG_PATH = () => process.env.FFMPEG_CLI || (IS_MAC ? '/opt/homebrew/bin/ffmpeg' : '/usr/bin/ffmpeg');
 const run = promisify(execFile);
 export const GREETINGS=[
   "Hello, I got a text message or email about a charge on my account. Can you help me?",
@@ -396,12 +404,17 @@ export async function transcribe(input,{format='mulaw',signal}={}) {
     // starts at sample zero ("Your call has been..." lost "Your", Dec 12).
     const padded=format==='mulaw'?Buffer.concat([Buffer.alloc(4800,0xff),input,Buffer.alloc(4800,0xff)]):input;
     await writeFile(source,format==='mulaw'?wav(decodeMuLaw(padded)):input,{mode:0o600});
-    const converted=join(dir,'speech.wav');await run(process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg',['-y','-v','error','-i',source,'-ar','16000','-ac','1',converted],{signal,timeout:15000});
-    const output=join(dir,'transcript');await run(process.env.WHISPER_CLI||'/opt/homebrew/bin/whisper-cli',['-m',process.env.WHISPER_MODEL||'/Users/avanek/.cache/whisper/ggml-small.en.bin','-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','5','-bo','5'],{signal,timeout:30000,maxBuffer:1024*1024});
+    const converted=join(dir,'speech.wav');await run(FFMPEG_PATH(),['-y','-v','error','-i',source,'-ar','16000','-ac','1',converted],{signal,timeout:15000});
+    const output=join(dir,'transcript');
+    // Dan CPU Whisper (Dec 22 2026): full 30s encoder window costs ~7s even
+    // for a 3s turn on the i7-4770; --audio-ctx 512 (~10s window) cuts a
+    // turn to ~3s. Mac keeps the full window. WHISPER_AUDIO_CTX overrides.
+    const audioCtx=process.env.WHISPER_AUDIO_CTX||(IS_MAC?'':'512');
+    await run(WHISPER_CLI_PATH(),['-m',WHISPER_MODEL_PATH(),'-f',converted,'-otxt','-of',output,'-nt','-np','-sns','-t','4','-bs','5','-bo','5',...(audioCtx?['-ac',audioCtx]:[])],{signal,timeout:30000,maxBuffer:1024*1024});
     return (await readFile(output+'.txt','utf8')).replace(/\[[^\]]*\]|\([^)]*\)/g,'').trim();
   }finally{await rm(dir,{recursive:true,force:true});}
 }
-const FFMPEG_BIN=process.env.FFMPEG_CLI||'/opt/homebrew/bin/ffmpeg';
+const FFMPEG_BIN=FFMPEG_PATH();
 // Run Edge TTS as a Python module, not via the venv edge-tts script: that
 // script's shebang embeds this folder's path, which contains spaces
 // (AI Projects), so the kernel splits the shebang and the spawn fails
@@ -428,8 +441,12 @@ const EDGE_VOICE_MAP={
 function edgeVoiceFor(voice){const v=String(voice||'');if(/Neural$/.test(v))return v;return EDGE_VOICE_MAP[v]||'en-US-RogerNeural';}
 function edgeRateFor(rate){const pct=Math.max(-50,Math.min(50,Math.round((Number(rate||150)/150-1)*100)));return (pct>=0?'+':'')+pct+'%';}
 async function renderSay(dir,text,voice,rate,signal){
-  const aiff=join(dir,'speech.aiff');await run('/usr/bin/say',['-v',voice,'-r',String(rate),'-o',aiff,'--',text],{signal,timeout:20000});
-  const raw=join(dir,'speech.mulaw');await run(FFMPEG_BIN,['-y','-v','error','-i',aiff,'-ar','8000','-ac','1','-af',CALL_FILTER,'-f','mulaw',raw],{signal,timeout:15000});
+  // Offline fallback voice: macOS `say` on the Mac, espeak-ng on Dan/Linux.
+  // Edge neural voices are primary on both; this only runs if Edge fails.
+  let rendered;
+  if(IS_MAC){rendered=join(dir,'speech.aiff');await run('/usr/bin/say',['-v',voice,'-r',String(rate),'-o',rendered,'--',text],{signal,timeout:20000});}
+  else{rendered=join(dir,'speech.wav');const espeakVoice=/UK/.test(String(voice))?'en-gb':'en-us';await run(process.env.ESPEAK_CLI||'/usr/bin/espeak-ng',['-v',espeakVoice,'-s',String(rate),'-w',rendered,'--',text],{signal,timeout:20000});}
+  const raw=join(dir,'speech.mulaw');await run(FFMPEG_BIN,['-y','-v','error','-i',rendered,'-ar','8000','-ac','1','-af',CALL_FILTER,'-f','mulaw',raw],{signal,timeout:15000});
   const body=await readFile(raw);return Buffer.concat([encodeMuLaw(breathPcm(0.75,1300,0.1)),body]);
 }
 async function renderEdge(dir,text,voice,rate,signal,voiceOverride){
@@ -474,7 +491,7 @@ export async function synthesize(text,{signal,voice=process.env.TTS_VOICE||'Dani
       catch(err2){
         if(signal?.aborted)throw signal.reason;
         const brief=String(err2?.message||err2).split('\n').filter(l=>/Error|error|failed|closed/i.test(l)).slice(-1)[0]||'unknown error';
-        console.error(`TTS: Edge voices ${primary}/${alternate} failed (${brief.trim()}); falling back to macOS say.`);
+        console.error(`TTS: Edge voices ${primary}/${alternate} failed (${brief.trim()}); falling back to ${IS_MAC?'macOS say':'espeak-ng'}.`);
         audio=await renderSay(dir,text,voice,rate,signal);
       }
     }
@@ -611,15 +628,11 @@ export async function reply(history,{signal,onFallback=()=>{},request=fetch,prof
   if(/\b(?:stop calling|hang up|end (?:this|the) call)\b/i.test(caller))return "All right. Goodbye.";
   if(/^(?:hello[,.! ]*)?(?:arthur[,.! ]*)?(?:how(?:'s| is) it going|how are you)(?:[,.! ?]*| today[.!?]*)$/i.test(caller.trim()))return "I'm doing all right, thanks. Who's calling?";
   const practical=practicalReply(caller,profile,{hasSpoken});if(practical)return practical;
-  const endpoint=(process.env.APPLE_FM_BASE_URL||'http://127.0.0.1:1976/v1')+'/chat/completions';
   const baseSystem=personaPrompt(profile);
   const maxTokens=getQuotedMessages(profile).length?140:100;
   const askModel=async(systemContent,temperature)=>{
-    const timeout=signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000);
-    const response=await request(endpoint,{method:'POST',headers:{'content-type':'application/json','accept':'application/json'},body:JSON.stringify({model:'system',messages:[{role:'system',content:systemContent},...history.slice(-10)],max_tokens:maxTokens,temperature,stream:false}),signal:timeout});
-    const d=await response.json();
-    if(!response.ok)throw Object.assign(new Error('Apple model unavailable: '+(d.error?.message||response.status)),{httpFailure:true});
-    return String(d.choices?.[0]?.message?.content||'').replace(new RegExp('^(?:'+name+'|Assistant)[.:,]\\s*','i'),'').replace(/[*#`]/g,'').trim();
+    const content=await modelChat([{role:'system',content:systemContent},...history.slice(-10)],{temperature,maxTokens,signal,request});
+    return content.replace(new RegExp('^(?:'+name+'|Assistant)[.:,]\\s*','i'),'').replace(/[*#`]/g,'').trim();
   };
   try {
     const first=await askModel(baseSystem,.65);

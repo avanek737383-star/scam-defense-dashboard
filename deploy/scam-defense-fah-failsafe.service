@@ -1,0 +1,6 @@
+[Unit]
+Description=Scam Defense Dashboard FAH folding gate fail-safe resume
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/avanek/scam-defense-dashboard/deploy/fah_failsafe.py
