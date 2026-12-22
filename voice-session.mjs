@@ -1,12 +1,12 @@
-import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText, isVoicemailRetryPrompt, isMailboxOptionsText } from './audio.mjs';
+import { EndpointDetector, transcribe, reply, synthesize, breathAudio, GREETING, THINKING_CUE, getRandomThinkingCue, encodeMuLaw, decodeMuLaw, isVoicemailGreeting,isCarrierFragment, dtmfTone, detectIvrMenu, isGoodbye, detectBeep, detectTelephonyTone, callerEnded, isPersonalVoicemailGreeting, isHoldPrompt, isCallScreeningPrompt, isIvrMenuText, formatSpokenDigits, isFullMailboxText, isVoicemailRetryPrompt, isMailboxOptionsText, isRecordedOfficeGreeting, isRecordedMenuPrompt, isBarePressPrompt } from './audio.mjs';
 
 // Answer wait (Andrew, Dec 14, 2026): persona does not speak on answer.
 // Listen first so the scammer (or voicemail greeting/beep) speaks first;
 // greeting only fires into sustained silence after this window.
 export const ANSWER_WAIT_MS=6000;
 export class VoiceSession {
-  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,greetingQuietMs=2500,postBeepSpeakMs=3500,postBeepQuietMs=700,partialVoicemailHangupMs=32000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
-    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,greetingQuietMs,postBeepSpeakMs,postBeepQuietMs,partialVoicemailHangupMs,profile,stt,llm,tts});
+  constructor({send,broadcast,onError=()=>{},onVoicemail=()=>{},onSilenceFallback=()=>{},onSilentAnswer=()=>{},onFirstSpeech=()=>{},onGoodbye=()=>{},onSilenceTimeout=()=>{},onTelephonyToneTimeout=()=>{},thinkDelayMs=400,silenceMs=1200,idleMs=10000,silenceHangupMs=15000,silenceFallbackMs=15000,telephonyToneHangupMs=8000,greetingQuietMs=2500,postBeepSpeakMs=3500,postBeepQuietMs=700,partialVoicemailHangupMs=32000,greetingHoldMs=5000,profile,stt=transcribe,llm=reply,tts=synthesize}) {
+    Object.assign(this,{send,broadcast,onError,onVoicemail,onSilenceFallback,onSilentAnswer,onFirstSpeech,onGoodbye,onSilenceTimeout,onTelephonyToneTimeout,thinkDelayMs,idleMs,silenceHangupMs,silenceFallbackMs,telephonyToneHangupMs,greetingQuietMs,postBeepSpeakMs,postBeepQuietMs,partialVoicemailHangupMs,greetingHoldMs,profile,stt,llm,tts});
     this.detector=new EndpointDetector({silenceMs});this.baseSilenceMs=silenceMs;
     this.history=[];this.mode='ai';this.epoch=0;this.serial=0;this.playing=false;this.busy=false;this.pending=null;this.pendingQueue=[];
     this.frames=0;this.playBargeFrames=0;this.playStartTime=0;this.breathPlayed=false;this.playInterim=false;this.playKind='answer';this.carrierSuspect=false;this.closed=false;this.heardSpeech=false;this.voiceFrames=0;this.followups=0;
@@ -14,13 +14,45 @@ export class VoiceSession {
     this.voicemailCapture=false;this.captureBeepFlushed=false;this.telephonyToneMs=0;this.telephonyToneTimedOut=false;this.lastVoicedAt=0;this.callerTurns=0;this.silenceFallbackFired=false;this.silenceFallbackTimer=null;this.connectedAt=Date.now();
     this.everVoiced=false;this.firstVoiceAt=0;this.maxFarEnergy=0;this.farVoicedMs=0;this.lastFarAudioAt=0;this.playFinal=false;this.silentAnswerFired=false;this.firstTurnResolved=false;this.lastToneAt=0;this.screeningNamed=false;this.ivrPresses=0;
     this.overlapHeldMs=0;this.overlapHeldEpisodes=0;this.playOverlapNoted=false;this.busyOverlapNoted=false;
-    this.farSoundMs=0;this.lastFarSoundAt=0;this.greetingDeferNoted=false;this.voicemailWatchdogTimer=null;this.partialVoicemailTimer=null;this.beepWatchdogArmed=false;this.voicemailHangupFired=false;this.finalMessageStarted=false;
+    this.farSoundMs=0;this.lastFarSoundAt=0;this.greetingDeferNoted=false;this.recordingSuspect=false;this.heldGreetingText='';this.heldGreetingAt=0;this.greetingHoldTimer=null;this.liveConfirmed=false;this.openingOverlapFrames=0;this.voicemailWatchdogTimer=null;this.partialVoicemailTimer=null;this.beepWatchdogArmed=false;this.voicemailHangupFired=false;this.finalMessageStarted=false;
     this.armSilenceFallback();
   }
   emit(type,data={}) { if(type==='transcript'&&data.role==='caller')this.callerTurns++; this.broadcast({type,...data}); }
   // A substantive caller turn has been classified (voicemail/IVR/hold turns
   // return before a user row is pushed), so a live person is on the line.
-  hasLiveTurn(){return this.conversed||this.history.some(m=>m.role==='user');}
+  hasLiveTurn(){return !this.recordingSuspect&&(this.conversed||this.history.some(m=>m.role==='user'));}
+  cancelGreetingHold(){clearTimeout(this.greetingHoldTimer);this.greetingHoldTimer=null;}
+  // Office-greeting hold (Dec 22, 2026): the greeting might be a recording,
+  // so the persona stays silent and listens. A menu/beep/next prompt segment
+  // reclassifies the call before this timer fires; sustained quiet means a
+  // live person answered and is waiting, so the opener finally speaks.
+  armGreetingHold(){
+    this.cancelGreetingHold();
+    this.greetingHoldTimer=setTimeout(()=>{this.greetingHoldTimer=null;void this.releaseGreetingHold();},this.greetingHoldMs);
+    this.greetingHoldTimer.unref?.();
+  }
+  async releaseGreetingHold(){
+    if(this.closed||this.mode!=='ai'||!this.recordingSuspect||!this.heldGreetingText)return;
+    const heldFor=Date.now()-this.heldGreetingAt;
+    const farRecent=this.lastFarAudioAt&&Date.now()-this.lastFarAudioAt<2500;
+    if(this.busy||this.playing||this.pending||this.pendingQueue.length||this.detector.talking||farRecent){
+      if(heldFor<25000){this.armGreetingHold();return;}
+      // Far-side audio kept coming for 25s without ever becoming a live
+      // turn: that is a recording, not a person waiting for a reply.
+      const opening=this.openingText;this.heldGreetingText='';
+      this.enterVoicemailCapture();
+      this.emit('transcript',{role:'system',kind:'voicemail-system',text:'The office greeting kept playing without a live reply, so this is treated as a recording instead of a conversation.'});
+      void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);
+      return;
+    }
+    const held=this.heldGreetingText;this.heldGreetingText='';this.recordingSuspect=false;this.carrierSuspect=false;
+    this.history.push({role:'user',content:held});
+    this.emit('status',{status:'Office greeting went quiet; treating it as a live answer and speaking the opener'});
+    this.busy=true;const controller=new AbortController();this.controller=controller;
+    try{this.conversed=true;await this.speak(this.profile?.greeting||GREETING,this.epoch,controller.signal,{});}
+    catch(e){if(e.name!=='AbortError')this.onError(e);}
+    finally{this.busy=false;if(this.controller===controller)this.controller=null;if(this.pendingQueue.length||this.pending)void this.drain();else if(!this.playing)this.armIdle();}
+  }
   cancelIdle() { clearTimeout(this.idleTimer); }
   pauseCallerSilence() {
     clearTimeout(this.silenceTimer);this.silenceTimer=null;
@@ -151,7 +183,7 @@ export class VoiceSession {
   }
   setMode(mode) {
     if(!['ai','paused','human'].includes(mode))throw new Error('Invalid mode');
-    clearTimeout(this.greetingTimer);if(mode!=='paused')this.cancelVoicemailTimers();this.interrupt();this.mode=mode;this.voicemailCapture=false;this.detector.maxMs=12000;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
+    clearTimeout(this.greetingTimer);this.cancelGreetingHold();if(mode!=='paused')this.cancelVoicemailTimers();this.interrupt();this.mode=mode;this.voicemailCapture=false;this.detector.maxMs=12000;this.pending=null;this.pendingQueue=[];this.detector.reset();this.emit('mode',{mode});
     if(mode==='ai')this.armIdle();else this.resetCallerSilence();
   }
   // Voicemail capture (Andrew, Dec 11, 2026): classifying the greeting used
@@ -164,7 +196,7 @@ export class VoiceSession {
   // prompt is spoken. Conversation/LLM/DTMF never run on captured rows.
   enterVoicemailCapture(){
     if(this.closed)return;
-    clearTimeout(this.greetingTimer);this.cancelIdle();this.resetCallerSilence();
+    clearTimeout(this.greetingTimer);this.cancelGreetingHold();this.cancelIdle();this.resetCallerSilence();
     this.mode='paused';this.voicemailCapture=true;this.captureBeepFlushed=false;
     this.detector.maxMs=4500;this.detector.silenceMs=500; // greeting segments endpoint fast so later lines (mailbox full) caption before carrier hangup
     this.emit('mode',{mode:'paused'});
@@ -419,12 +451,33 @@ export class VoiceSession {
       // mailbox) that just answered, before a live turn is established.
       // Operator takeover/hangup/speak-callback still interrupt explicitly.
       if(this.hasLiveTurn()&&this.playKind!=='greeting'){
+        // Opening-phase yield (Dec 22, 2026): hold-the-floor was designed
+        // for a confirmed live caller, but when the "live turn" was really
+        // a recording greeting, it made Evelyn talk over the recording for
+        // seconds at a time ("finishing anyway", 7.5s of held overlap).
+        // Until the far side has actually responded to the persona
+        // (liveConfirmed), sustained far-side speech through our opening
+        // means we misread a recording: yield, stop speaking, and let the
+        // next prompt segment classify the call. Brief interjections
+        // still hold the floor as before.
+        if(!this.liveConfirmed){
+          this.openingOverlapFrames=voiced&&isVoiceEnergy?this.openingOverlapFrames+bytes.length/160:Math.max(0,this.openingOverlapFrames-1);
+          if(this.openingOverlapFrames>=75){
+            this.openingOverlapFrames=0;this.recordingSuspect=true;
+            this.emit('status',{status:'Far side kept speaking through the opening; yielding and listening for a recording prompt instead of talking over it'});
+            this.interrupt();
+            return;
+          }
+        }
         if(voiced&&isVoiceEnergy){
           this.overlapHeldMs+=bytes.length/8;
           this.playBargeFrames+=bytes.length/160;
           if(this.playBargeFrames>=10&&!this.playOverlapNoted){
             this.playOverlapNoted=true;this.overlapHeldEpisodes++;
-            this.emit('status',{status:`Talk-over detected — ${this.profile?.name||'the persona'} is finishing anyway`});
+            // Only announce holding the floor once a live caller is
+            // confirmed; in the opening phase this may still turn out to
+            // be a recording we are about to yield to (Dec 22, 2026).
+            if(this.liveConfirmed)this.emit('status',{status:`Talk-over detected — ${this.profile?.name||'the persona'} is finishing anyway`});
           }
         }else this.playBargeFrames=Math.max(0,this.playBargeFrames-1);
         return;
@@ -556,11 +609,41 @@ export class VoiceSession {
         this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
         void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
       }
+      const userTurns=this.history.filter(m=>m.role==='user').length;
+      // Strong recorded-prompt wording or a bare press fragment in the
+      // opening phase is a recording menu, never conversation -- even if
+      // an earlier greeting fragment was misread as a live turn and the
+      // persona already spoke (Dec 22, 2026: "Press 5." after the office
+      // greeting got a conversational answer because a user turn existed
+      // and the bare fragment failed the IVR-menu test). Reclassify the
+      // whole call: ignore the menu, wait for the beep, leave the message.
+      if(!this.liveConfirmed&&userTurns<=1&&(isRecordedMenuPrompt(text)||isBarePressPrompt(text))){
+        this.recordingSuspect=true;this.conversed=false;this.heldGreetingText='';this.cancelGreetingHold();
+        this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
+        this.emit('status',{status:'Recording menu prompt detected; ignoring the menu and waiting for the beep instead of answering it'});
+        void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
+      }
+      // Ambiguous office greeting: hold the reply and listen (see
+      // isRecordedOfficeGreeting). A second office/prompt segment while
+      // held confirms the recording; a conversational segment or quiet
+      // releases the hold as a live answer.
+      if(!this.liveConfirmed&&userTurns===0&&isRecordedOfficeGreeting(text)){
+        if(this.heldGreetingText){
+          this.recordingSuspect=true;this.heldGreetingText='';this.cancelGreetingHold();
+          this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
+          this.emit('status',{status:'Office greeting continued; treating the far side as a recording and waiting for the beep'});
+          void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
+        }
+        this.recordingSuspect=true;this.carrierSuspect=true;this.heldGreetingText=displayText;this.heldGreetingAt=Date.now();
+        this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});
+        this.emit('status',{status:'Office greeting could be a recording; listening for a menu or beep instead of answering over it'});
+        this.armGreetingHold();return;
+      }
       // A "press N" menu in a call whose opening already smells like
       // voicemail (callback number, mailbox, leave-a-message) is a voicemail
       // menu: per Andrew's rule the menu is ignored and the message is left
       // after the beep - the digit is NOT pressed.
-      if(!this.conversed&&detectIvrMenu(text)&&(this.carrierSuspect||/callback|leave a (?:message|callback)|mailbox|voice ?mail/i.test(opening))){
+      if(!this.conversed&&detectIvrMenu(text)&&(this.carrierSuspect||this.recordingSuspect||/callback|leave a (?:message|callback)|mailbox|voice ?mail/i.test(opening))){
         this.enterVoicemailCapture();this.emit('transcript',{role:'caller',text:displayText,kind:'voicemail',durationMs});this.emit('status',{status:'Voicemail menu detected; ignoring the menu and waiting for the beep'});void Promise.resolve().then(()=>this.onVoicemail(opening,{requireBeep:true})).catch(this.onError);return;
       }
       const ivrDigit=detectIvrMenu(text);
@@ -573,7 +656,10 @@ export class VoiceSession {
         this.emit('status',{status:'Hold/transfer announcement detected; waiting for live representative'});
         return;
       }
-      this.followups=0;this.resetCallerSilence();this.history.push({role:'user',content:displayText});this.emit('transcript',{role:'caller',text:displayText,kind:'speech',durationMs});this.emit('status',{status:'Thinking'});
+      this.followups=0;this.resetCallerSilence();
+      if(this.heldGreetingText){this.history.push({role:'user',content:this.heldGreetingText});this.heldGreetingText='';this.recordingSuspect=false;this.carrierSuspect=false;this.cancelGreetingHold();}
+      if(this.history.some(m=>m.role==='assistant'))this.liveConfirmed=true;
+      this.history.push({role:'user',content:displayText});this.emit('transcript',{role:'caller',text:displayText,kind:'speech',durationMs});this.emit('status',{status:'Thinking'});
       const thinkCadenceDelay = (this.thinkDelayMs && this.thinkDelayMs <= 50)
         ? this.thinkDelayMs
         : Math.round((this.thinkDelayMs || 400) + (Math.random() * 120 - 60));
@@ -605,6 +691,10 @@ export class VoiceSession {
         }
       }
       if(answerErr)throw answerErr;
+      if(this.recordingSuspect&&!this.liveConfirmed){
+        this.emit('status',{status:'Far side kept speaking through the opening; holding the reply and listening for a recording prompt'});
+        return;
+      }
       this.conversed=true;
       if(this.epoch!==epoch||this.mode!=='ai')return;
       await this.speak(answer,epoch,controller.signal,{final:isGoodbye(answer)&&callerEnded(text)&&!isIvrMenuText(text),preparedAudio:answerAudio});
@@ -630,7 +720,7 @@ export class VoiceSession {
     const durationMs=Math.round(audio.length/8);
     this.emit('transcript',{role:'ai',text,interim,durationMs,audioAt:Date.now(),...(kind?{kind}:{})});
     this.emit('transcript_start',{role:'ai',text,interim,durationMs});
-    this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.playOverlapNoted=false;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
+    this.playing=true;this.finishing=final;this.playFinal=final;this.playStartTime=Date.now();this.playBargeFrames=0;this.openingOverlapFrames=0;this.playOverlapNoted=false;this.playInterim=interim;this.playKind=greeting?'greeting':(interim?'cue':'answer');
     this.emit('status',{status:interim?'Thinking':'Speaking'});
     // A mark confirms carrier playback; it does not prove that a person heard it.
     this.mark=`speech-${epoch}-${++this.serial}`;
@@ -703,7 +793,7 @@ export class VoiceSession {
   }
   close() {
     if(this.closed)return;
-    this.closed=true;clearTimeout(this.greetingTimer);clearTimeout(this.silenceFallbackTimer);this.cancelVoicemailTimers();this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);
+    this.closed=true;clearTimeout(this.greetingTimer);this.cancelGreetingHold();clearTimeout(this.silenceFallbackTimer);this.cancelVoicemailTimers();this.cancelIdle();this.resetCallerSilence();clearTimeout(this.playbackTimer);
     // A finished utterance may still have a short browser playout tail. Only
     // cancel active speech/generation, and never clear twice on socket closure.
     if(this.playing||this.busy)this.interrupt();else{this.epoch++;this.controller?.abort();}

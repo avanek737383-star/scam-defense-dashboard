@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,isVoicemailRetryPrompt,formatSpokenDigits,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
+import {encodeMuLaw,decodeMuLaw,EndpointDetector,wav,reply,detectIvrMenu,GREETINGS,normalizePhoneNumber,VoicemailGate,voicemailGateReady,breathAudio,breathPcm,isVoicemailGreeting,isVoicemailRetryPrompt,isRecordedOfficeGreeting,isRecordedMenuPrompt,isBarePressPrompt,formatSpokenDigits,detectBeep,isHoldPrompt,practicalReply,clarification} from '../audio.mjs';import {VoiceSession} from '../voice-session.mjs';
 const tick=()=>new Promise(r=>setImmediate(r));const spoken=encodeMuLaw(Int16Array.from({length:160},(_,i)=>Math.sin(i*.2)*7000));const silence=Buffer.alloc(160,255);
 test('mu-law conversion retains speech amplitude and signed polarity',()=>{const p=Int16Array.from([-30000,-8000,-1000,0,1000,8000,30000]);const decoded=decodeMuLaw(encodeMuLaw(p));for(let i=0;i<p.length;i++)assert.ok(Math.abs(decoded[i]-p[i])<Math.max(15,Math.abs(p[i])*.06));assert.equal(wav(p).readUInt32LE(40),14);});
 test('endpointing requires real speech followed by silence',()=>{const d=new EndpointDetector();for(let i=0;i<80;i++)assert.ok(!d.feed(silence).utterance);for(let i=0;i<20;i++)assert.ok(!d.feed(spoken).utterance);let result;for(let i=0;i<35;i++)result=d.feed(silence);assert.ok(result.utterance.length>3000);});
@@ -51,7 +51,7 @@ test('greeting playback is protected against echo and early transients, but stil
 test('a live answer holds the floor to the end of the sentence; operator interrupt still works',async()=>{
   const sent=[],events=[];
   const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},profile:{name:'Frank'},tts:async()=>spoken});
-  v.history.push({role:'user',content:'Hello, are you there?'});v.conversed=true;
+  v.history.push({role:'user',content:'Hello, are you there?'});v.conversed=true;v.liveConfirmed=true;
   await v.speak('Now, as I was saying, I got this notice and I do not understand it.');
   assert.ok(v.playing);
   v.playStartTime=Date.now()-5000;
@@ -615,5 +615,114 @@ test('mailbox options after the final message hang up promptly (Helen, Dec 19)',
   v.queueUtterance(Buffer.from(spoken));await v.drain();await tick();
   assert.ok(goodbyes>before,'options caption after message triggers hangup');
   assert.ok(events.some(e=>e.type==='transcript'&&e.kind==='voicemail-options'));
+  v.close();
+});
+
+test('recorded office greeting and bare press prompt classifiers (Dec 22, 2026)',()=>{
+  assert.ok(isRecordedOfficeGreeting('Hello, this is Michael Goodman, Office.'));
+  assert.ok(isRecordedOfficeGreeting("Hello, this is Michael Goodman's office."));
+  assert.ok(isRecordedOfficeGreeting('You have reached the office of Michael Goodman.'));
+  assert.ok(!isRecordedOfficeGreeting('Hello, this is Michael Goodman. How can I help you?'));
+  assert.ok(isRecordedMenuPrompt('Please listen carefully as our menu options have changed.'));
+  assert.ok(isBarePressPrompt('Press 5.'));
+  assert.ok(isBarePressPrompt('press five'));
+  assert.ok(!isBarePressPrompt('Press 5 to leave a numeric page.'));
+  assert.ok(!isBarePressPrompt('I need you to press 5 on your phone right now.'));
+});
+
+test('Evelyn Dec 22: office greeting then Press 5 is a recording, never conversation',async()=>{
+  // Exact transcript sequence from the live call: the recording greeting
+  // was answered conversationally, she talked over it, then "Press 5."
+  // got another conversational answer. Neither segment may produce
+  // persona speech, DTMF, or a history turn; the call goes to voicemail
+  // capture and waits for the beep.
+  const sent=[],events=[];let n=0,voicemail=0;
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},
+    onVoicemail:async()=>{voicemail++;},greetingHoldMs:60000,
+    profile:{name:'Evelyn',greeting:'Hello? I am calling about the prize notice I received.'},
+    stt:async()=>['Hello, this is Michael Goodman, Office.','Press 5.'][n++]??'extra',
+    llm:async()=>{throw Error('Must not converse with a recording');},
+    tts:async()=>{throw Error('Must not speak over a recording');}});
+  v.pendingQueue=[spoken,spoken];await v.drain();
+  for(let i=0;i<20&&v.mode!=='paused';i++)await tick();
+  await tick();await tick();
+  assert.equal(v.mode,'paused','recording goes to voicemail capture');
+  assert.equal(v.voicemailCapture,true);
+  assert.equal(voicemail,1,'voicemail flow fired once');
+  assert.equal(v.history.length,0,'no conversational history from a recording');
+  assert.equal(v.conversed,false);
+  assert.ok(!events.some(e=>e.type==='transcript'&&e.role==='ai'),'persona never spoke');
+  assert.ok(!sent.some(e=>e.event==='media'),'no speech or DTMF sent');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.kind==='voicemail'&&/Michael Goodman/.test(e.text)),'greeting captioned as voicemail, not SPOKEN');
+  assert.ok(events.some(e=>e.type==='transcript'&&e.kind==='voicemail'&&/Press 5/.test(e.text)),'press prompt captioned as voicemail');
+  v.close();
+});
+
+test('office greeting released by a conversational reply is a live answer',async()=>{
+  const events=[];let n=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},greetingHoldMs:60000,
+    profile:{name:'Evelyn',greeting:'Hello? I am calling about the prize notice I received.'},
+    stt:async()=>["Hello, this is Michael Goodman's office.",'Hello? Who is calling, please?'][n++]??'extra',
+    llm:async()=>'Hello? I am calling about the prize notice I received.',
+    tts:async()=>spoken});
+  v.pendingQueue=[spoken,spoken];await v.drain();
+  for(let i=0;i<30&&!events.some(e=>e.type==='transcript'&&e.role==='ai');i++)await tick();
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='ai'&&/prize notice/.test(e.text)),'persona answers once a live person speaks');
+  assert.ok(v.history.some(m=>m.role==='user'&&/office/.test(m.content)),'held greeting kept as context');
+  assert.equal(v.recordingSuspect,false);
+  v.close();
+});
+
+test('office greeting that goes quiet releases the opener as a live answer',async()=>{
+  const events=[];
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},greetingHoldMs:30,
+    profile:{name:'Evelyn',greeting:'Hello? I am calling about the prize notice I received.'},
+    stt:async()=>'Hello, this is Michael Goodman, Office.',
+    llm:async()=>{throw Error('Opener is scripted, not generated');},
+    tts:async()=>spoken});
+  v.pending=spoken;await v.drain();
+  assert.ok(!events.some(e=>e.type==='transcript'&&e.role==='ai'),'silent while the greeting might still be a recording');
+  await new Promise(r=>setTimeout(r,120));
+  assert.ok(events.some(e=>e.type==='transcript'&&e.role==='ai'&&/prize notice/.test(e.text)),'opener speaks into sustained quiet');
+  assert.equal(v.recordingSuspect,false);
+  v.close();
+});
+
+test('bare Press 5 after one misread live turn reclassifies the call as a recording',async()=>{
+  const events=[];let n=0,llmCalls=0,voicemail=0;
+  const v=new VoiceSession({send:()=>{},broadcast:e=>events.push(e),onError:()=>{},greetingHoldMs:60000,
+    onVoicemail:async()=>{voicemail++;},
+    profile:{name:'Evelyn',greeting:'Hello? I am calling about the prize notice I received.'},
+    stt:async()=>['Hello, this is Michael Goodman.','Press 5.'][n++]??'extra',
+    llm:async()=>{llmCalls++;return 'Hello? I am calling about the prize notice I received.';},
+    tts:async()=>spoken});
+  v.pending=spoken;await v.drain();
+  assert.equal(llmCalls,1);
+  if(v.playing)v.markPlayed(v.mark);
+  v.pending=spoken;await v.drain();
+  assert.equal(llmCalls,1,'press prompt never reaches the model');
+  assert.equal(v.mode,'paused');
+  assert.equal(v.conversed,false,'false live conversation is unwound so the beep flow can fire');
+  assert.equal(voicemail,1);
+  assert.ok(!events.some(e=>e.type==='transcript'&&e.role==='ai'&&/let me check/i.test(e.text)));
+  v.close();
+});
+
+test('sustained far-side speech through the opening yields instead of finishing anyway',async()=>{
+  const sent=[],events=[];
+  const v=new VoiceSession({send:e=>sent.push(e),broadcast:e=>events.push(e),onError:()=>{},
+    profile:{name:'Evelyn'},tts:async()=>spoken});
+  v.history.push({role:'user',content:'Hello, this is Michael Goodman.'});v.conversed=true;
+  await v.speak('Hello? I am calling about the prize notice I received. It said to call this number about claiming it.');
+  assert.ok(v.playing);
+  v.playStartTime=Date.now()-5000;
+  for(let i=0;i<30;i++)v.receive(spoken);
+  assert.ok(v.playing,'brief overlap still holds the floor');
+  for(let i=0;i<60;i++)v.receive(spoken);
+  assert.equal(v.playing,false,'sustained recording speech stops the persona');
+  assert.ok(sent.some(e=>e.event==='clear'));
+  assert.equal(v.recordingSuspect,true);
+  assert.ok(events.some(e=>e.type==='status'&&/yielding/.test(e.status)));
+  assert.ok(!events.some(e=>e.type==='status'&&/finishing anyway/.test(e.status)));
   v.close();
 });

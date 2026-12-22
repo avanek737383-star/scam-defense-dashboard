@@ -152,6 +152,44 @@ export function isCarrierFragment(text){
     || /^you have reached the (?:voice ?mail|mailbox)\b/.test(t)&&t.length<48;
 }
 export function isPersonalVoicemailGreeting(text){return /\b(?:busy|in a meeting|not here|not available)\b/i.test(text)&&/\b(?:call you (?:right )?back|leave (?:me )?a message)\b/i.test(text);}
+// Recorded office greetings (Evelyn / Michael Goodman, Dec 22, 2026): the
+// far side was a voicemail/IVR recording whose only transcribed segment was
+// "Hello, this is Michael Goodman, Office." -- a greeting fragment with no
+// leave-a-message / not-available wording, so it classified as a live
+// scammer and Evelyn answered over the recording. A name-plus-office
+// greeting is ambiguous (a live receptionist can say it too), so the
+// session holds its reply and listens for the next segment instead of
+// conversing: a menu/beep confirms the recording, a conversational reply
+// or sustained quiet confirms a live person.
+export function isRecordedOfficeGreeting(text){
+  if(!text)return false;
+  const t=String(text).replace(/\s+/g,' ');
+  return /\bthis is [^,.]{1,48},\s*(?:the\s+)?office\b/i.test(t)
+    || /\bthis is (?:the\s+)?office of\b/i.test(t)
+    || /\byou(?:'ve| have) reached (?:the\s+)?office of\b/i.test(t)
+    || /\bwelcome to (?:the\s+)?office of\b/i.test(t)
+    || /\bthank you for calling (?:the\s+)?office of\b/i.test(t)
+    || /\b(?:hello|hi),?\s+this is [^,.]{1,48}(?:'s|\u2019s) office\b/i.test(t);
+}
+// Strong recorded-prompt wording: nobody live opens a call this way, so
+// these go straight to voicemail capture without a hold.
+export function isRecordedMenuPrompt(text){
+  if(!text)return false;
+  const t=String(text).replace(/\s+/g,' ');
+  return /\bmenu options have changed\b/i.test(t)
+    || /\bplease listen carefully\b/i.test(t)
+    || /\boffice hours are\b/i.test(t)
+    || /\bif this is an emergency\b/i.test(t)
+    || /\bthank you for calling\b[^.]{0,80}\b(?:office hours|press|menu)\b/i.test(t);
+}
+// A bare "Press 5." with nothing around it is a recording-menu fragment,
+// never a conversational turn (Dec 22, 2026: it arrived after the office
+// greeting, failed the IVR-menu test because a user turn already existed,
+// and Evelyn answered it with "Well... let me check." plus her question).
+export function isBarePressPrompt(text){
+  if(!text)return false;
+  return /^\s*(?:please\s+)?(?:press|dial|hit|enter)\s+(?:[0-9]|one|two|three|four|five|six|seven|eight|nine|zero|star|pound|\*|#)[.!]?\s*$/i.test(String(text));
+}
 // Voicemail retry prompts (Andrew, Dec 14, 2026): a custom greeting was
 // detected, then the mailbox looped "I couldn't hear you ... leave a
 // message" because the beep was never confirmed. A retry prompt is proof
