@@ -3,6 +3,15 @@
 A private, supervised phone dashboard with local speech recognition, local
 dialogue, and neural speech synthesis.
 
+> **Published-history note (Dec 22, 2026):** this repository is a
+> scrubbed-history mirror of the live deployment. Every real phone number
+> in the code, tests, docs, and commit history was rewritten to a
+> fictional 555-01xx number (area codes and formatting preserved), and no
+> secrets, call data, or credentials are tracked. The live dashboard runs
+> from a separate private checkout with its real configuration in a
+> git-ignored `.env`; future syncs to this repo must be re-scrubbed the
+> same way before pushing.
+
 ## Dan deployment (v0.3.0, Dec 22 2026)
 
 The dashboard now runs on Dan (`fedora`, `~/scam-defense-dashboard`) as
